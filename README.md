@@ -105,7 +105,10 @@ MIT © fackee
 
 ---
 
+<a id="english"></a>
 # dsh-wecom-bot (English)
+
+[中文](#dsh-wecom-bot) | English
 
 A DeepSeek Harness (DSH) plugin that bridges **WeCom (企业微信) AI bots** — API-mode long
 connection — to your agent: each WeCom user gets a durable DSH session, so group and
