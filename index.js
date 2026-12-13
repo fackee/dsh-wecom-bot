@@ -1,0 +1,950 @@
+/**
+ * dsh-wecom-bot — 企业微信智能机器人 ⇆ DSH agent 桥。
+ *
+ * 通过官方 @wecom/aibot-node-sdk 与企业微信保持 WebSocket 长连接
+ * （wss://openws.work.weixin.qq.com，aibot_subscribe 订阅 + 心跳保活），
+ * 收到用户消息后按"用户维度"定位一个持久 DSH 会话：
+ *
+ *   单聊会话 id: wecom-<botId>-u-<userid>
+ *   群聊会话 id: wecom-<botId>-g-<chatid>   （需 allowGroups: true）
+ *
+ * 会话不存在则创建（并绑定 agentPreset），存在且未存活则恢复——
+ * 历史由 DSH 会话日志持久化，因此每个用户与机器人的记忆跨重启保留。
+ * 用户消息通过 agent.followup() 注入，回合结束后把最终 assistant 文本
+ * 回传企业微信；开启 streamReply 时按 text-delta 流式分段推送。
+ *
+ * 运行时只依赖注入的 Cordis 服务与 @wecom/aibot-node-sdk，
+ * 不导入 @deepseek-ai/* 运行时包，避免装载第二份 DSH 副本。
+ *
+ * @module dsh-wecom-bot
+ */
+
+import { randomUUID } from 'node:crypto'
+import path from 'node:path'
+import z from '@deepseek-ai/schemastery'
+import sdkModule, * as sdkNamed from '@wecom/aibot-node-sdk'
+
+/** Stable Cordis plugin name. */
+export const name = 'wecom-bot-bridge'
+
+/** Core services required before the bridge can drive a turn. */
+export const inject = ['agents', 'sessions', 'agentDefaultModel', 'tools']
+
+/** Plugin config: WeCom credentials and per-user session policy. */
+export const Config = z.object({
+  /** 企业微信管理后台获取的机器人 BotID；留空（且无环境变量）时桥保持休眠。 */
+  botId: z.string().default(''),
+  /** 机器人 Secret；留空时回退读取进程环境变量 WECOM_BOT_SECRET。 */
+  secret: z.string().default(''),
+  /** 机器人会话使用的 agent preset 组合 id。 */
+  agentPreset: z.string().default('standard'),
+  /** 会话工作目录（绝对路径）；留空使用 Host 默认目录。 */
+  workspaceDir: z.string().default(''),
+  /** 无人值守会话的审批策略：never=自动拒绝需审批操作；ask=转 GUI 应答。 */
+  approvalPolicy: z.union(['ask', 'never']).default('never'),
+  /** 是否把助手文本增量流式推送回企业微信。 */
+  streamReply: z.boolean().default(true),
+  /** 是否同时响应群聊（按群 chatid 建会话）。 */
+  allowGroups: z.boolean().default(false),
+  /** 用户当天首次进入会话时发送的欢迎语（replyWelcome，5 秒内）。 */
+  greeting: z.string().default(''),
+  /** 单回合处理上限（毫秒），超时向用户提示仍在处理。0 表示不限时。 */
+  turnTimeoutMs: z.number().default(600000),
+  /**
+   * 多机器人列表。非空时忽略顶层 botId/secret（环境变量回退也只作用于单机器人模式），
+   * 每个条目是一条独立长连接，可覆盖 agentPreset / allowGroups / greeting。
+   */
+  bots: z.array(z.object({
+    /** 备注名（仅日志与会话标题用途，可选）。 */
+    name: z.string().default(''),
+    botId: z.string().required(),
+    secret: z.string().required(),
+    /** 机器人显示名称；注入消息前缀「消息来自{name}机器人: 」供 agent 识别角色。 */
+    name: z.string().default(''),
+    agentPreset: z.string().default(''),
+    allowGroups: z.boolean().default(false),
+    greeting: z.string().default(''),
+  })).default([]),
+})
+
+/* ------------------------------------------------------------------ */
+/* WeCom SDK surface                                                   */
+/* ------------------------------------------------------------------ */
+
+const WSClient = sdkNamed.WSClient ?? sdkModule?.WSClient ?? sdkModule?.default?.WSClient
+const newReqId =
+  sdkNamed.generateReqId ?? (prefix => `${prefix}_${randomUUID().replaceAll('-', '')}`)
+
+/**企业微信流式回复单帧 content 的字节上限（协议 20480 字节，留安全余量）。 */
+const MAX_FRAME_BYTES = 20000
+
+/**
+ * 按字节安全截断 UTF-8 文本（按码点迭代，不会截断多字节字符中间）。
+ * @param {string} text - 原文。
+ * @param {number} maxBytes - 最大字节数。
+ * @returns {string} 截断后的文本。
+ */
+function utf8Truncate(text, maxBytes) {
+  let bytes = 0
+  let out = ''
+  for (const ch of String(text)) {
+    const code = ch.codePointAt(0)
+    const size = code > 0x7ff ? (code > 0xffff ? 4 : 3) : (code > 0x7f ? 2 : 1)
+    if (bytes + size > maxBytes) break
+    out += ch
+    bytes += size
+  }
+  return out
+}
+
+/**
+ * 把长文本按字节上限切分为多段，用于超长回复的多条流消息发送。
+ * @param {string} text - 原文。
+ * @param {number} maxBytes - 每段最大字节数。
+ * @returns {string[]} 分段结果（至少为空数组，不会返回空段）。
+ */
+function utf8Chunks(text, maxBytes) {
+  const chunks = []
+  let current = ''
+  let bytes = 0
+  for (const ch of String(text)) {
+    const code = ch.codePointAt(0)
+    const size = code > 0x7ff ? (code > 0xffff ? 4 : 3) : (code > 0x7f ? 2 : 1)
+    if (bytes + size > maxBytes && current !== '') {
+      chunks.push(current)
+      current = ''
+      bytes = 0
+    }
+    current += ch
+    bytes += size
+  }
+  if (current !== '') chunks.push(current)
+  return chunks
+}
+
+/* ------------------------------------------------------------------ */
+/* helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+/** Brand-compatible session id minting; runtime strings carry no brand. */
+const asSessionId = value => /** @type {string} */ (value)
+
+/** Sanitize a WeCom identifier into a filesystem-safe session-id fragment. */
+function idFragment(value) {
+  return String(value ?? 'unknown').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80)
+}
+
+/** Resolve the durable session identity for one incoming message body. */
+function sessionKeyFor(config, body) {
+  const bot = idFragment(config.botId)
+  if (body?.chattype === 'group' && body?.chatid) {
+    return asSessionId(`wecom-${bot}-g-${idFragment(body.chatid)}`)
+  }
+  return asSessionId(`wecom-${bot}-u-${idFragment(body?.from?.userid)}`)
+}
+
+/** Build an identified user-role message; mirrors dsh-llm createUserMessage. */
+function makeUserMessage(text) {
+  return Object.freeze({
+    id: randomUUID(),
+    role: 'user',
+    content: Object.freeze([{ type: 'text', text: String(text) }]),
+    source: Object.freeze({ kind: 'user' }),
+  })
+}
+
+/**
+ * Prefix one user text with the receiving bot's identity so the agent can
+ * recognize which robot relayed the message and respond in the right role.
+ * Uses the configured display name; falls back to the raw botId; a fully
+ * unidentified entry passes the text through unchanged.
+ */
+function prefixBotSource(eff, text) {
+  const name = String(eff?.name ?? '').trim()
+  const label = name !== '' ? name : String(eff?.botId ?? '').trim()
+  if (label === '') return String(text)
+  return `消息来自${label}机器人: ${String(text)}`
+}
+
+/** Admit a numeric position as an existing Session event offset. */
+function atSeq(value) {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new TypeError(`session seq must be a non-negative safe integer, got ${String(value)}`)
+  }
+  return value
+}
+
+/** Extract a promptable text payload from one WeCom message body. */
+function extractText(body) {
+  if (!body) return ''
+  if (typeof body.text?.content === 'string' && body.text.content.trim() !== '') {
+    return body.text.content
+  }
+  if (typeof body.voice?.content === 'string' && body.voice.content.trim() !== '') {
+    return body.voice.content
+  }
+  const items = body.mixed?.msg_item
+  if (Array.isArray(items)) {
+    const parts = items
+      .map(item => (typeof item?.text?.content === 'string' ? item.text.content : ''))
+      .filter(part => part.trim() !== '')
+    if (parts.length > 0) return parts.join('\n')
+  }
+  return ''
+}
+
+/** Read the preset a session log records, mirroring the headless adoption rules. */
+function recordedPreset(header, events) {
+  let preset = typeof header?.agentPreset === 'string' && header.agentPreset !== ''
+    ? header.agentPreset
+    : undefined
+  if (events) {
+    try {
+      for (const event of events) {
+        const candidate = /** @type {any} */ (event)
+        if (candidate?.type !== 'agent-preset/selected') continue
+        const selected = candidate?.data?.agentPreset
+        if (typeof selected === 'string' && selected !== '') preset = selected
+      }
+    } catch { /* non-iterable event snapshot */ }
+  }
+  return preset
+}
+
+/** Await and dispose an observation handle across both dispose protocols. */
+async function disposeObservation(observation) {
+  if (!observation) return
+  try {
+    if (typeof observation[Symbol.asyncDispose] === 'function') await observation[Symbol.asyncDispose]()
+    else if (typeof observation.dispose === 'function') await observation.dispose()
+    else if (typeof observation[Symbol.dispose] === 'function') observation[Symbol.dispose]()
+  } catch { /* disposal is best-effort */ }
+}
+
+/**
+ * Aggregate one turn interval's final assistant text and end reason,
+ * following the headless runner's durable-log summary.
+ */
+function summarizeSession(session, firstSeq) {
+  let started = false
+  let text = ''
+  let reason
+  const length = Number(session?.seq ?? 0)
+  for (let seq = firstSeq; seq < length; seq++) {
+    const event = session?.eventAt?.(atSeq(seq))
+    if (event === undefined) break
+    if (event.type === 'turn/start') {
+      started = true
+      reason = undefined
+      continue
+    }
+    if (!started) continue
+    if (event.type === 'assistant/message') {
+      const joined = (event.data?.message?.content ?? [])
+        .filter(block => block?.type === 'text')
+        .map(block => block.text)
+        .join('')
+      if (joined !== '') text = joined
+    }
+    if (event.type === 'turn/end') reason = event.data?.reason
+  }
+  return { text, reason }
+}
+
+/* ------------------------------------------------------------------ */
+/* WeCom streamer                                                      */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Attach a cumulative text streamer for one turn.
+ *
+ * 企微流式协议语义：每一帧的 content 都是「到目前为止的全文」，客户端对相邻
+ * 两帧做 diff 渲染打字机效果；finish=true 帧的 content 即最终落定的消息。
+ * 因此本 streamer 维护累积全文：创建时立即下发占位帧（默认「AI思考中……」，
+ * 在模型推理、尚无文本输出时可见）；text-delta 到来时追加到 full，首个真实
+ * 文本立即替换占位；随后节流地把 full 的（字节安全）快照逐帧下发；结束时以
+ * 权威全文（回合摘要）作为 finish 帧落定。超长文本自动分段为多条流消息。
+ *
+ * @returns a handle with `finish(finalText)` and `abort()`.
+ */
+function attachStreamer(ctx, agent, client, frame, logger, placeholder) {
+  const FLUSH_CHARS = 400
+  const FLUSH_MS = 1200
+  const streamId = newReqId('stream')
+  const state = { full: '', sent: 0, opened: false, finished: false, pumping: false, urgent: false }
+
+  const sendFrame = async (content, finish) => {
+    try {
+      await client.replyStream(frame, streamId, content, finish === true)
+      state.opened = true
+      return true
+    } catch (error) {
+      logger?.warn?.(`wecom-bot: 流式回复帧发送失败：${error?.message ?? String(error)}`)
+      return false
+    }
+  }
+
+  // 占位首帧：模型还在推理、没有文本输出时，用户先看到「AI思考中……」。
+  const initial = String(placeholder ?? '')
+  if (initial !== '') void sendFrame(initial, false)
+
+  const pump = async () => {
+    if (state.finished || state.pumping) return
+    if (state.full === '') return
+    // urgent：首个真实文本到达，立即发一帧替换占位；其后按新增量阈值节流。
+    const fresh = state.full.length - state.sent
+    if (state.urgent !== true && fresh < FLUSH_CHARS) return
+    state.pumping = true
+    try {
+      // 每帧都携带截止当前的完整全文（协议要求），并做字节安全截断。
+      const content = utf8Truncate(state.full, MAX_FRAME_BYTES)
+      const ok = content === '' ? false : await sendFrame(content, false)
+      if (ok) {
+        state.sent = state.full.length
+        state.urgent = false
+      }
+    } finally {
+      state.pumping = false
+    }
+  }
+
+  const timer = setInterval(() => { void pump() }, FLUSH_MS)
+  timer.unref?.()
+  const dispose = ctx.on('agent/assistant-stream', ({ agent: subject, frame: liveFrame }) => {
+    if (subject !== agent || state.finished) return
+    const chunk = /** @type {any} */ (liveFrame)?.chunk
+    if (chunk?.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
+      state.full += chunk.text
+      if (state.sent === 0) state.urgent = true // 首个真实文本：立即替换占位帧
+      void pump()
+    }
+  })
+
+  const waitPumpSettled = async () => {
+    while (state.pumping) await new Promise(resolve => setTimeout(resolve, 40))
+  }
+
+  return {
+    /**
+     * Close the stream. `finalText`（回合摘要的权威全文）作为 finish 帧落定；
+     * 与流内累积不一致时以 finalText 为准。超长文本分段为多条流消息。
+     */
+    async finish(finalText) {
+      if (state.finished) return
+      state.finished = true
+      clearInterval(timer)
+      dispose()
+      await waitPumpSettled()
+      const text = String(finalText ?? state.full ?? '')
+      if (text === '') {
+        // 已开流的空回合：以空帧落定（真实反映"没有文本回复"）。
+        if (state.opened) await sendFrame('', true)
+        return
+      }
+      const chunks = utf8Chunks(text, MAX_FRAME_BYTES)
+      if (chunks.length <= 1) {
+        await sendFrame(text, true)
+        return
+      }
+      // 超长文本：当前流以首段收尾，余下各段作为独立一次性流消息。
+      await sendFrame(chunks[0], true)
+      for (let i = 1; i < chunks.length; i++) {
+        try {
+          await client.replyStream(frame, newReqId('stream'), chunks[i], true)
+        } catch (error) {
+          logger?.error?.(`wecom-bot: 分段回复发送失败：${error?.message ?? String(error)}`)
+          return
+        }
+      }
+    },
+    /** Stop consuming deltas without sending anything further. */
+    abort() {
+      if (state.finished) return
+      state.finished = true
+      clearInterval(timer)
+      dispose()
+    },
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* plugin                                                              */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Mount the WeCom bridge.
+ * @param ctx - Host root context carrying the agent/session services.
+ * @param config - validated bridge configuration.
+ */
+export function apply(ctx, config) {
+  const logger = {
+    info: (...args) => { try { ctx.logger?.info?.(...args) } catch { /* noop */ } },
+    warn: (...args) => { try { ctx.logger?.warn?.(...args) } catch { /* noop */ } },
+    error: (...args) => { try { ctx.logger?.error?.(...args) } catch { /* noop */ } },
+  }
+  registerConfigTool(ctx, config, logger)
+  if (typeof WSClient !== 'function') {
+    logger.error('wecom-bot: @wecom/aibot-node-sdk 未提供 WSClient，桥保持休眠')
+    return
+  }
+
+  // 多机器人：bots 列表非空时逐条装配独立长连接；为空时回退到顶层单机器人
+  // 配置（此时才允许 WECOM_BOT_ID / WECOM_BOT_SECRET 环境变量兜底）。
+  const entries = Array.isArray(config.bots) && config.bots.length > 0
+    ? config.bots
+    : [{
+      botId: (config.botId ?? '').trim() !== '' ? config.botId.trim() : String(process.env.WECOM_BOT_ID ?? '').trim(),
+      secret: (config.secret ?? '').trim() !== '' ? config.secret : String(process.env.WECOM_BOT_SECRET ?? ''),
+    }]
+
+  const seenIds = new Set()
+  let mounted = 0
+  for (const bot of entries) {
+    const botId = String(bot?.botId ?? '').trim()
+    const secret = String(bot?.secret ?? '')
+    if (botId === '' || secret === '') {
+      logger.warn(`wecom-bot: 跳过 botId/secret 不完整的机器人条目（botId: ${botId === '' ? '(空)' : botId}）`)
+      continue
+    }
+    if (seenIds.has(botId)) {
+      logger.warn(`wecom-bot: 重复的 botId ${botId}，该条目已跳过`)
+      continue
+    }
+    seenIds.add(botId)
+    const eff = {
+      botId,
+      secret,
+      name: String(bot?.name ?? '').trim(),
+      agentPreset: String(bot?.agentPreset ?? '').trim() !== '' ? String(bot.agentPreset) : config.agentPreset,
+      allowGroups: bot?.allowGroups === undefined || bot?.allowGroups === null
+        ? config.allowGroups === true
+        : bot.allowGroups === true,
+      greeting: String(bot?.greeting ?? ''),
+    }
+    ctx.effect(() => mountClient(ctx, config, eff, logger), `wecom-bot.client.${botId}`)
+    mounted++
+  }
+  if (mounted === 0) {
+    logger.warn('wecom-bot: 没有可装配的机器人（bots 列表为空或 botId/secret 缺失，亦无环境变量兜底），桥保持休眠')
+    return
+  }
+  logger.info(`wecom-bot: 桥已装配 ${mounted} 个机器人（${[...seenIds].join(', ')}），per-user 会话已启用`)
+}
+
+/**
+ * Mount one WeCom long connection for a single bot entry.
+ * @param ctx - Host root context carrying the agent/session services.
+ * @param config - validated bridge configuration (shared fields).
+ * @param eff - effective per-bot fields: botId, secret, agentPreset, allowGroups, greeting.
+ * @param logger - guarded Host logger.
+ */
+function mountClient(ctx, config, eff, logger) {
+  if (typeof WSClient !== 'function') return
+
+  /** Serialized turn processing per session key. */
+  const chains = new Map()
+  /** Recent message ids for redelivery deduplication. */
+  const seen = new Map()
+
+  function markSeen(msgid) {
+    if (!msgid) return false
+    const now = Date.now()
+    for (const [key, ts] of seen) {
+      if (now - ts > 600_000) seen.delete(key)
+    }
+    if (seen.has(msgid)) return true
+    seen.set(msgid, now)
+    if (seen.size > 1000) {
+      const oldest = seen.keys().next().value
+      if (oldest !== undefined) seen.delete(oldest)
+    }
+    return false
+  }
+
+  /** Chain one unit of work behind the session's previous work. */
+  function enqueue(key, work) {
+    const previous = chains.get(key) ?? Promise.resolve()
+    const next = previous.catch(() => { /* previous failure already reported */ }).then(work)
+    chains.set(key, next.finally(() => {
+      if (chains.get(key) === next) chains.delete(key)
+    }))
+    return next
+  }
+
+  /** Resolve the absolute working directory for bot sessions. */
+  function resolveCwd() {
+    const configured = String(config.workspaceDir ?? '').trim()
+    if (configured !== '') {
+      return path.isAbsolute(configured) ? configured : path.resolve(process.cwd(), configured)
+    }
+    try {
+      const fallback = ctx.get('workingDirectory')?.defaultDirectory
+      if (typeof fallback === 'string' && fallback !== '') return fallback
+    } catch { /* optional peer */ }
+    return process.cwd()
+  }
+
+  /** Current provider/model pair for a fresh or resumed run. */
+  function buildAgentOptions() {
+    try {
+      const selection = ctx.get('agentDefaultModel')?.currentSelection?.()
+      return selection ? { ...selection } : {}
+    } catch (error) {
+      logger.warn(`wecom-bot: 读取默认模型失败（${error?.message ?? error}），将使用运行时默认`)
+      return {}
+    }
+  }
+
+  /** Preset-mounting setup callback for one acquire call. */
+  function presetSetup(presetId) {
+    return async (agentCtx) => {
+      const preset = String(presetId ?? '').trim()
+      const presets = ctx.get('agentPresets')
+      if (presets && preset !== '') await presets.mount(agentCtx, preset)
+    }
+  }
+
+  /**
+   * Attach a bot session to the workspace owning its cwd, so the GUI sidebar
+   * groups it under that workspace instead of "Ungrouped". Mirrors what
+   * session.create does for GUI sessions (`workspace.attachSession`).
+   * Idempotent and best-effort: an unavailable registry or a cwd without a
+   * workspace record only logs, never fails message processing.
+   */
+  async function attachToWorkspace(sessionId, userid) {
+    let workspaceRegistry
+    try {
+      workspaceRegistry = ctx.get('workspaceRegistry')
+    } catch {
+      workspaceRegistry = undefined
+    }
+    if (!workspaceRegistry?.resolveByPath) return
+    try {
+      const cwd = resolveCwd()
+      const workspace = await workspaceRegistry.resolveByPath(cwd)
+      if (workspace === undefined) {
+        logger.info(`wecom-bot: cwd ${cwd} 未注册为工作区，会话 ${sessionId} 保持未分组`)
+        return
+      }
+      if (!workspace.attachSession) return
+      await workspace.attachSession(sessionId)
+      logger.info(`wecom-bot: 会话 ${sessionId}（用户 ${userid}）已归入工作区 ${workspace.path}`)
+    } catch (error) {
+      logger.warn(`wecom-bot: 会话 ${sessionId} 归入工作区失败（不影响消息处理）：${error?.message ?? String(error)}`)
+    }
+  }
+
+  /**
+   * Acquire the live agent for one durable per-user session: reuse a live
+   * agent, resume the persisted log, or create a brand-new session.
+   */
+  async function acquireAgent(sessionId, userid) {
+    const agents = ctx.get('agents')
+    const live = agents?.get?.(sessionId)
+    if (live !== undefined && live !== null) {
+      await live.whenIdle?.()
+      return live
+    }
+    const agentOptions = buildAgentOptions()
+    const query = ctx.get('sessionQuery')
+    if (query?.observeSession) {
+      let observation
+      try {
+        observation = await query.observeSession(sessionId)
+      } catch {
+        observation = undefined
+      }
+      if (observation) {
+        try {
+          const usePreset = recordedPreset(observation.header, observation.events) ?? eff.agentPreset
+          const handle = await agents.resume({
+            resumeSessionId: sessionId,
+            agentOptions,
+            setup: presetSetup(usePreset),
+          })
+          // Repair membership for sessions persisted before attach existed
+          // (idempotent: re-attaching an already-attached session is a no-op).
+          await attachToWorkspace(sessionId, userid)
+          logger.info(`wecom-bot: 已恢复会话 ${sessionId}（用户 ${userid}）`)
+          return handle.agent
+        } finally {
+          await disposeObservation(observation)
+        }
+      }
+    }
+    const handle = await agents.create({
+      sessionId,
+      meta: { cwd: resolveCwd() },
+      agentOptions,
+      setup: presetSetup(eff.agentPreset),
+    })
+    try {
+      ctx.get('sessionTitle')?.rename?.(handle.agent.session, `企微 ${userid}`)
+    } catch { /* title is cosmetic */ }
+    await attachToWorkspace(sessionId, userid)
+    logger.info(`wecom-bot: 已创建会话 ${sessionId}（用户 ${userid}，cwd ${resolveCwd()}）`)
+    return handle.agent
+  }
+
+  /** Drive one turn to quiescence with a bounded wait. */
+  async function waitQuiescent(agent, timeoutMs) {
+    const subagents = ctx.get('subagents')
+    const work = (async () => {
+      while (true) {
+        const idleSeq = Number(agent.session.seq)
+        await agent.whenIdle()
+        let treeBusy = false
+        try {
+          treeBusy = subagents ? await subagents.waitForTreeWork(agent) : false
+        } catch {
+          treeBusy = false
+        }
+        if (!treeBusy && agent.status === 'idle' && Number(agent.session.seq) === idleSeq) return
+        await new Promise(resolve => setTimeout(resolve, 60))
+      }
+    })()
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      let timer
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`回合超过 ${Math.round(timeoutMs / 1000)} 秒仍未完成`)), timeoutMs)
+      })
+      timer?.unref?.()
+      try {
+        await Promise.race([work, timeout])
+      } finally {
+        clearTimeout(timer)
+      }
+    } else {
+      await work
+    }
+  }
+
+  /** Passive one-shot stream reply carrying the complete text. */
+  async function sendText(client, frame, text) {
+    const payload = utf8Truncate(String(text ?? ''), MAX_FRAME_BYTES)
+    if (payload === '') return
+    try {
+      await client.replyStream(frame, newReqId('stream'), payload, true)
+    } catch (error) {
+      logger.error(`wecom-bot: 回复发送失败：${error?.message ?? String(error)}`)
+    }
+  }
+
+  /** Process one deduplicated user message end to end. */
+  async function processMessage(client, frame, body, text, userid) {
+    const sessionId = sessionKeyFor(eff, body)
+    try {
+      await ctx.get('loader')?.await?.()
+      const agent = await acquireAgent(sessionId, userid)
+      try {
+        if (config.approvalPolicy !== undefined) {
+          ctx.get('approval')?.setPolicy?.(agent, config.approvalPolicy)
+        }
+      } catch { /* policy is best-effort */ }
+
+      const firstSeq = Number(agent.session.seq)
+      const streamer = config.streamReply === true
+        ? attachStreamer(ctx, agent, client, frame, logger, 'AI思考中……')
+        : undefined
+      let failure
+      let failureSeq = 0
+      const stopErrors = ctx.on('agent/error', ({ agent: subject, error }) => {
+        if (subject === agent) {
+          failure = error
+          failureSeq = Number(agent.session.seq)
+        }
+      })
+      const stopTerminal = ctx.on('session/event', (session, event) => {
+        if (session === agent.session && event?.type === 'turn/end'
+          && failure !== undefined && Number(event.seq) >= failureSeq) {
+          failure = undefined
+        }
+      })
+      let timedOut = false
+      try {
+        agent.followup(makeUserMessage(prefixBotSource(eff, text)))
+        try {
+          await waitQuiescent(agent, config.turnTimeoutMs)
+        } catch (error) {
+          timedOut = true
+          logger.warn(`wecom-bot: 会话 ${sessionId} 等待回合超时：${error?.message ?? error}`)
+        }
+      } finally {
+        stopErrors()
+        stopTerminal()
+      }
+
+      try {
+        await ctx.get('sessions')?.flush?.(agent.session)
+      } catch { /* flush is best-effort */ }
+
+      const outcome = summarizeSession(agent.session, firstSeq)
+      if (timedOut) {
+        // 累积协议：用落定帧把占位/部分内容替换为超时提示。
+        if (streamer !== undefined) await streamer.finish('⏳ 还在处理上一个请求，完成后会继续；请稍后再发一条消息。')
+        else await sendText(client, frame, '⏳ 还在处理上一个请求，完成后会继续；请稍后再发一条消息。')
+        return
+      }
+      if (failure !== undefined || outcome.reason?.kind === 'error') {
+        const detail = failure?.message ?? outcome.reason?.error?.message ?? '未知错误'
+        if (streamer !== undefined) await streamer.finish(`⚠️ 处理失败：${detail}`)
+        else await sendText(client, frame, `⚠️ 处理失败：${detail}`)
+        return
+      }
+      if (streamer !== undefined) {
+        // finish 帧携带权威全文（协议：finish 帧 content 即最终落定消息）。
+        await streamer.finish(outcome.text)
+        if (outcome.text === '') await sendText(client, frame, '（本轮没有产生文本回复）')
+      } else {
+        await sendText(client, frame, outcome.text !== '' ? outcome.text : '（本轮没有产生文本回复）')
+      }
+    } catch (error) {
+      logger.error(`wecom-bot: 会话 ${sessionId} 处理失败：${error?.stack ?? error}`)
+      await sendText(client, frame, `⚠️ 处理失败：${error?.message ?? String(error)}`)
+    }
+  }
+
+  /** Route one WeCom callback frame into the bridge. */
+  function handleMessage(client, frame) {
+    const body = /** @type {any} */ (frame?.body)
+    const userid = body?.from?.userid
+    if (!userid) return
+    const isGroup = body?.chattype === 'group'
+    if (isGroup && body?.chatid === undefined) return
+    if (isGroup && eff.allowGroups !== true) return
+    if (markSeen(body?.msgid)) return
+    let text = extractText(body)
+    if (isGroup) {
+      // 群聊 @ 触发的消息通常以「@机器人名 」开头：剥离后再注入 prompt。
+      text = text.replace(/^@[^@\s]{1,64}\s*/, '').trim()
+      if (text === '') return // 纯 @ 无内容：不触发回合
+    }
+    if (text === '') {
+      void sendText(client, frame, '目前我暂时只能处理文字消息哦～')
+      return
+    }
+    void enqueue(sessionKeyFor(eff, body), () => processMessage(client, frame, body, text, userid))
+  }
+
+  // Mount the long connection; the returned closure disposes it. Registered
+  // by apply() inside ctx.effect() per bot entry.
+  const client = new WSClient({
+    botId: eff.botId,
+    secret: eff.secret,
+    logger: {
+      debug: () => { /* SDK debug noise stays off */ },
+      info: message => logger.info(`wecom-bot[${eff.botId}][sdk]: ${message}`),
+      warn: message => logger.warn(`wecom-bot[${eff.botId}][sdk]: ${message}`),
+      error: message => logger.error(`wecom-bot[${eff.botId}][sdk]: ${message}`),
+    },
+  })
+  client.on('connected', () => logger.info(`wecom-bot[${eff.botId}]: 已连接企业微信长连接`))
+  client.on('authenticated', () => logger.info(`wecom-bot[${eff.botId}]: 机器人认证成功，开始接收消息`))
+  client.on('disconnected', reason => logger.warn(`wecom-bot[${eff.botId}]: 连接断开：${reason}`))
+  client.on('reconnecting', attempt => logger.warn(`wecom-bot[${eff.botId}]: 第 ${attempt} 次重连…`))
+  client.on('error', error => logger.error(`wecom-bot[${eff.botId}]: 连接错误：${error?.message ?? String(error)}`))
+  client.on('message', frame => handleMessage(client, frame))
+  client.on('event', frame => {
+    const kind = /** @type {any} */ (frame?.body)?.event?.event_type
+      ?? /** @type {any} */ (frame?.body)?.event?.type
+    logger.info(`wecom-bot[${eff.botId}]: 收到事件 ${String(kind ?? '(未知)')}`)
+  })
+  client.on('event.enter_chat', frame => {
+    if (String(eff.greeting ?? '').trim() === '') return
+    void client.replyWelcome(frame, {
+      msgtype: 'text',
+      text: { content: String(eff.greeting) },
+    }).catch(error => logger.warn(`wecom-bot[${eff.botId}]: 欢迎语发送失败：${error?.message ?? error}`))
+  })
+  client.connect()
+  logger.info(`wecom-bot[${eff.botId}]: 桥已装配（preset ${eff.agentPreset || '(默认)'}，群聊 ${eff.allowGroups ? '开' : '关'}）`)
+  return () => {
+    try {
+      client.disconnect()
+    } catch { /* already down */ }
+    chains.clear()
+    seen.clear()
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* configuration tool                                                  */
+/* ------------------------------------------------------------------ */
+
+/** Mask one secret for display: presence and rough size, never the value. */
+function maskSecret(secret) {
+  const text = String(secret ?? '')
+  if (text === '') return '(未设置)'
+  return `${text.slice(0, 4)}…（${text.length} 字符）`
+}
+
+/** Render one configured bot entry as a readable line. */
+function renderBot(bot, index) {
+  const name = String(bot?.name ?? '').trim()
+  return `${index + 1}.${name ? ` 「${name}」` : ''} ${bot.botId}  secret=${maskSecret(bot.secret)}  preset=${bot.agentPreset || '(全局)'}  群聊=${bot.allowGroups ? '开' : '关'}${bot.greeting ? `  欢迎语="${bot.greeting}"` : ''}`
+}
+
+/**
+ * Register the model-facing configuration tool. Available even while the
+ * bridge is dormant, so an agent can set up the very first bot credentials.
+ */
+function registerConfigTool(ctx, config, logger) {
+  const tools = ctx.get('tools')
+  if (tools === undefined || typeof tools.register !== 'function') {
+    logger.warn('wecom-bot: tools 服务不可用，配置工具未注册')
+    return
+  }
+
+  const definition = {
+    name: 'wecom_bot_config',
+    description:
+      '管理 wecom-bot-bridge 插件的企业微信机器人配置。list 列出已配置机器人（Secret 打码）；'
+      + 'set_secret 为指定 BotID 设置/更新 Secret；set_name 设置/更新机器人显示名称（注入消息前缀「消息来自{name}机器人: 」）；'
+      + 'update 更新已有机器人的可选字段（allowGroups/agentPreset/greeting/name/secret，botId 留空且给出 allowGroups 时应用到全部机器人）；'
+      + 'add 新增机器人（BotID+Secret，可带 name/preset/群聊/欢迎语覆盖）；remove 删除机器人。保存后插件自动重启并按新配置重连。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'set_secret', 'set_name', 'update', 'add', 'remove'],
+          description: 'list 列出 | set_secret 设密 | set_name 设名 | update 更新字段 | add 新增 | remove 删除。',
+        },
+        botId: {
+          type: 'string',
+          description: '机器人 BotID。set_secret / set_name / update（单机器人）/ remove 时必填；update 时留空且给出 allowGroups 会应用到全部机器人。',
+        },
+        secret: {
+          type: 'string',
+          description: '该 BotID 对应的 Secret。set_secret / add 时必填；update 可选。',
+        },
+        name: {
+          type: 'string',
+          description: '机器人显示名称。set_name 必填；add/update 可选。消息注入时前缀「消息来自{name}机器人: 」供 agent 识别角色。',
+        },
+        agentPreset: {
+          type: 'string',
+          description: '可选（add/update）：该机器人的 agent preset 覆盖；留空用全局 agentPreset。',
+        },
+        allowGroups: {
+          type: 'boolean',
+          description: '可选（add/update）：是否响应群聊 @ 消息。update 时若 botId 留空则应用到全部机器人。',
+        },
+        greeting: {
+          type: 'string',
+          description: '可选（add/update）：用户当天首次进入会话时的欢迎语。',
+        },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: { report: { type: 'string' } },
+        required: ['report'],
+        additionalProperties: false,
+      },
+      render: (_args, value) => [{ type: 'text', text: value.report }],
+    },
+    async execute(args, exec) {
+      const editor = ctx.get('configEditor')
+      const entry = ctx.fiber?.entry
+      if (editor === undefined || typeof editor.edit !== 'function' || entry === undefined) {
+        throw new Error('当前 profile 未提供配置编辑器，无法保存机器人配置')
+      }
+      const current = (Array.isArray(config.bots) ? config.bots : []).map(bot => ({ ...bot }))
+
+      if (args.action === 'list') {
+        const lines = current.length === 0
+          ? ['（尚未配置任何机器人）']
+          : current.map((bot, index) => renderBot(bot, index))
+        return { report: `企业微信机器人配置（共 ${current.length} 个）：\n${lines.join('\n')}` }
+      }
+
+      const botId = String(args.botId ?? '').trim()
+      if (args.action === 'set_secret') {
+        if (botId === '' || String(args.secret ?? '') === '') {
+          throw new Error('set_secret 需要 botId 和 secret 两个参数')
+        }
+        const target = current.find(bot => String(bot?.botId ?? '').trim() === botId)
+        if (target === undefined) {
+          throw new Error(`未找到 BotID "${botId}"；当前已配置：${current.map(bot => bot.botId).join(', ') || '(无)'}`)
+        }
+        target.secret = String(args.secret)
+        await editor.edit(entry, (cur) => ({ ...cur, bots: current }))
+        return { report: `已更新 ${botId} 的 Secret。插件正在重启并按新配置重连。` }
+      }
+
+      if (args.action === 'set_name') {
+        if (botId === '') {
+          throw new Error('set_name 需要 botId 参数')
+        }
+        const target = current.find(bot => String(bot?.botId ?? '').trim() === botId)
+        if (target === undefined) {
+          throw new Error(`未找到 BotID "${botId}"；当前已配置：${current.map(bot => bot.botId).join(', ') || '(无)'}`)
+        }
+        const name = String(args.name ?? '').trim()
+        target.name = name
+        await editor.edit(entry, (cur) => ({ ...cur, bots: current }))
+        return {
+          report: name === ''
+            ? `已清除 ${botId} 的显示名称（此后消息前缀回退为 BotID）。插件正在重启并按新配置重连。`
+            : `已设置 ${botId} 的显示名称为「${name}」，后续消息将以「消息来自${name}机器人: 」前缀注入。插件正在重启并按新配置重连。`,
+        }
+      }
+
+      if (args.action === 'update') {
+        // botId 留空且给出 allowGroups → 应用到全部机器人（批量开关群聊）。
+        const applyAll = botId === '' && args.allowGroups !== undefined
+        const targets = applyAll ? current : current.filter(bot => String(bot?.botId ?? '').trim() === botId)
+        if (targets.length === 0) {
+          throw new Error(`未找到 BotID "${botId}"；当前已配置：${current.map(bot => bot.botId).join(', ') || '(无)'}`)
+        }
+        for (const target of targets) {
+          if (args.name !== undefined) target.name = String(args.name).trim()
+          if (args.agentPreset !== undefined) target.agentPreset = String(args.agentPreset)
+          if (args.allowGroups !== undefined) target.allowGroups = args.allowGroups === true
+          if (args.greeting !== undefined) target.greeting = String(args.greeting)
+          if (args.secret !== undefined && args.secret !== '') target.secret = String(args.secret)
+        }
+        await editor.edit(entry, (cur) => ({ ...cur, bots: current }))
+        const names = targets.map(t => t.botId).join(', ')
+        return {
+          report: `已更新 ${names}${args.allowGroups !== undefined ? `（群聊=${args.allowGroups === true ? '开' : '关'}）` : ''}。插件正在重启并按新配置重连。`,
+        }
+      }
+
+      if (args.action === 'add') {
+        if (botId === '' || String(args.secret ?? '') === '') {
+          throw new Error('add 需要 botId 和 secret 两个参数')
+        }
+        if (current.some(bot => String(bot?.botId ?? '').trim() === botId)) {
+          throw new Error(`BotID "${botId}" 已存在；如需更新 Secret 请用 set_secret。`)
+        }
+        current.push({
+          botId,
+          secret: String(args.secret),
+          name: String(args.name ?? '').trim(),
+          agentPreset: String(args.agentPreset ?? ''),
+          allowGroups: args.allowGroups === true,
+          greeting: String(args.greeting ?? ''),
+        })
+        await editor.edit(entry, (cur) => ({ ...cur, bots: current }))
+        return { report: `已添加机器人 ${botId}${String(args.name ?? '').trim() ? `（「${String(args.name).trim()}」）` : ''}。插件正在重启并按新配置重连。` }
+      }
+
+      // remove
+      if (botId === '') throw new Error('remove 需要 botId 参数')
+      const next = current.filter(bot => String(bot?.botId ?? '').trim() !== botId)
+      if (next.length === current.length) {
+        throw new Error(`未找到 BotID "${botId}"；当前已配置：${current.map(bot => bot.botId).join(', ') || '(无)'}`)
+      }
+      await editor.edit(entry, (cur) => ({ ...cur, bots: next }))
+      return { report: `已删除机器人 ${botId}（剩余 ${next.length} 个）。插件正在重启并按新配置重连。` }
+    },
+  }
+
+  ctx.effect(() => tools.register(definition), 'wecom-bot.config-tool')
+  logger.info('wecom-bot: 配置工具 wecom_bot_config 已注册')
+}

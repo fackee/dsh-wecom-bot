@@ -1,0 +1,65 @@
+{
+  "name": "dsh-wecom-bot",
+  "version": "1.2.0",
+  "type": "module",
+  "description": "企业微信智能机器人桥插件：通过 WebSocket 长连接接入企微智能机器人（API 模式），按用户维度驱动持久化 DSH 会话；支持多机器人、群聊 @、流式回复、会话内工具配置。DeepSeek Harness plugin: WeCom AI bot bridge over WebSocket long connection with per-user durable sessions, multi-bot, group @-mention, streaming replies.",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "README.en.md",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "@deepseek-ai/schemastery": "3.19.0",
+    "@wecom/aibot-node-sdk": "^1.0.7"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "author": "fackee",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fackee/dsh-wecom-bot.git"
+  },
+  "bugs": {
+    "url": "https://github.com/fackee/dsh-wecom-bot/issues"
+  },
+  "homepage": "https://github.com/fackee/dsh-wecom-bot#readme",
+  "icon": "./icon.svg",
+  "keywords": [
+    "deepseek",
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "dsh-desktop",
+    "wecom",
+    "wechat-work",
+    "qywx",
+    "ai-bot",
+    "bot",
+    "websocket"
+  ]
+}

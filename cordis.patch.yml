@@ -1,0 +1,40 @@
+# WeCom (企业微信) intelligent-bot bridge.
+# The row starts dormant until botId + secret are configured; then it keeps a
+# WebSocket long connection to WeCom and drives one DSH session per user.
+# Single-bot mode: fill botId/secret below (or use WECOM_BOT_ID / WECOM_BOT_SECRET).
+# Multi-bot mode: fill `bots` instead; each entry keeps its own long connection
+# and may override agentPreset / allowGroups / greeting.
+- insert:
+    - id: wecom-bot-bridge
+      name: 'dsh-wecom-bot'
+      config:
+        # --- 单机器人模式 ---
+        # 企业微信管理后台（智能机器人 API 模式 · 长连接）获取的 BotID 与 Secret。
+        # 留空且无环境变量时桥保持休眠。
+        botId: ''
+        secret: ''
+        # 机器人会话使用的默认 agent preset 组合 id。
+        agentPreset: standard
+        # --- 多机器人模式 ---
+        # 非空时忽略上面的 botId/secret 与环境变量兜底，每个条目一条独立长连接。
+        bots: []
+        #  botId: bot-aaa 的 Secret
+        #  secret: ''
+        #  agentPreset: ''        # 留空用全局 agentPreset
+        #  allowGroups: false     # 留空用全局 allowGroups
+        #  greeting: ''           # 留空不发欢迎语
+        #  - botId: bot-bbb
+        #    secret: ''
+        # --- 共享字段 ---
+        # 会话工作目录（绝对路径）；留空使用 Host 默认目录。
+        workspaceDir: ''
+        # 无人值守会话的审批策略：never=自动拒绝需审批操作；ask=转 GUI 应答。
+        approvalPolicy: never
+        # 是否把助手文本增量流式推送回企业微信。
+        streamReply: true
+        # 是否同时响应群聊（按群 chatid 建会话）。
+        allowGroups: false
+        # 用户当天首次进入会话时发送的欢迎语（replyWelcome，5 秒内）。
+        greeting: ''
+        # 单回合处理上限（毫秒），超时向用户提示仍在处理。0 表示不限时。
+        turnTimeoutMs: 600000

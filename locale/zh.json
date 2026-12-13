@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "企业微信机器人桥",
+    "description": "通过 WebSocket 长连接接入一个或多个企业微信智能机器人，按用户维度驱动持久化 DSH 会话。配置 botId 与 Secret（或 bots 列表）后，直接在企微里给机器人发消息即可触发 agent。",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "WeCom bot bridge",
+    "description": "Connects a WeCom intelligent bot over a WebSocket long connection and drives one durable DSH session per user. Configure botId and secret, then chat with the bot to trigger the agent.",
+    "detail": "docs/DETAIL.md"
+  }
+}
