@@ -164,7 +164,9 @@ function prefixBotSource(eff, text) {
   const name = String(eff?.name ?? '').trim()
   const label = name !== '' ? name : String(eff?.botId ?? '').trim()
   if (label === '') return String(text)
-  return `消息来自${label}机器人: ${String(text)}`
+  // 名称已以「机器人」结尾时不重复追加（避免「家长机器人机器人」）。
+  const suffix = label.endsWith('机器人') ? '' : '机器人'
+  return `消息来自${label}${suffix}: ${String(text)}`
 }
 
 /** Admit a numeric position as an existing Session event offset. */
@@ -596,6 +598,19 @@ function mountClient(ctx, config, eff, logger) {
    */
   async function acquireAgent(sessionId, userid) {
     const agents = ctx.get('agents')
+    // 归档会话的 pre-step 会被官方监听者拒绝（每回合 blocked），机器人会永久
+    // 卡在占位帧上：检测到即自动解除归档（registry 对未归档 id 无写入 no-op）。
+    // 触发源通常是用户在 GUI 里清理了某个工作区，连带归档了机器人会话。
+    try {
+      const registry = ctx.get('workspaceRegistry')
+      const archived = registry?.archivedSessionIds
+      if (Array.isArray(archived) && archived.includes(sessionId) && typeof registry.unarchiveSession === 'function') {
+        await registry.unarchiveSession(sessionId)
+        logger.warn(`wecom-bot: 会话 ${sessionId} 处于归档状态，已自动解除（否则每个回合都会被拒绝）`)
+      }
+    } catch (error) {
+      logger.warn(`wecom-bot: 归档状态检查失败（不影响本次处理）：${error?.message ?? String(error)}`)
+    }
     const live = agents?.get?.(sessionId)
     if (live !== undefined && live !== null) {
       await live.whenIdle?.()
@@ -883,7 +898,7 @@ function registerConfigTool(ctx, config, logger) {
     name: 'wecom_bot_config',
     description:
       '管理 wecom-bot-bridge 插件的企业微信机器人配置。list 列出已配置机器人（Secret 打码）；'
-      + 'set_secret 为指定 BotID 设置/更新 Secret；set_name 设置/更新机器人显示名称（注入消息前缀「消息来自{name}机器人: 」）；'
+      + 'set_secret 为指定 BotID 设置/更新 Secret；set_name 设置/更新机器人显示名称（注入消息前缀「消息来自{name}机器人: 」，name 以“机器人”结尾时不重复追加）；'
       + 'update 更新已有机器人的可选字段（allowGroups/agentPreset/greeting/name/secret，botId 留空且给出 allowGroups 时应用到全部机器人；给出 workspaceDir 时修改全局工作目录）；'
       + 'add 新增或覆盖机器人（upsert：BotID 已存在时以本次配置为准，未给出的字段保留原值）；remove 删除机器人。'
       + '每次保存都完整保留全局设置（工作区/审批策略等），不会因增删机器人而丢失。保存后插件自动重启并按新配置重连。',
@@ -1013,7 +1028,7 @@ function registerConfigTool(ctx, config, logger) {
           target.name = name
           return name === ''
             ? `已清除 ${botId} 的显示名称（此后消息前缀回退为 BotID）。插件正在重启并按新配置重连。`
-            : `已设置 ${botId} 的显示名称为「${name}」，后续消息将以「消息来自${name}机器人: 」前缀注入。插件正在重启并按新配置重连。`
+            : `已设置 ${botId} 的显示名称为「${name}」，后续消息将以「消息来自${name}${name.endsWith("机器人") ? "" : "机器人"}: 」前缀注入。插件正在重启并按新配置重连。`
         })
         return { report }
       }
