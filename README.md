@@ -94,7 +94,7 @@ docs/DETAIL.md      详细使用说明
 
 ## ⚠️ 已知限制
 
-- **媒体消息**（图片/文件/视频）暂不支持接收与回发；语音按转文本处理。
+- **媒体接收已支持**：图片/文件/视频自动下载解密存为 DSH 附件并注入模型；语音按转文本处理；媒体回发暂未支持。
 - 企微智能机器人**暂不支持「引用原消息」回复**（官方能力边界），插件按普通消息回复；入站引用内容不处理。
 - 群聊消息需 `allowGroups: true` 才处理；需先 @ 机器人（企微侧行为）。
 - **Plugins 配置页**在 Web GUI 可用；DSH Desktop 桌面版当前不装载第三方 bundle 的浏览器模块，桌面版请用 `wecom_bot_config` 工具或 YAML 配置（功能等价）。
@@ -201,7 +201,7 @@ docs/DETAIL.md      Detailed usage guide
 
 ## ⚠️ Limitations
 
-- Media messages (image/file/video) are not supported yet; voice is transcribed.
+- Incoming media is supported: images/files/videos are downloaded, decrypted and stored as DSH attachments for the model; voice is transcribed. Outbound media replies are not implemented yet.
 - WeCom does not expose a native “reply quoting” API for intelligent bots; the plugin
   replies as plain messages and ignores incoming quote content.
 - Group messages require `allowGroups: true` and an @-mention (WeCom-side behavior).
