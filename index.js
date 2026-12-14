@@ -145,11 +145,12 @@ function sessionKeyFor(config, body) {
 }
 
 /** Build an identified user-role message; mirrors dsh-llm createUserMessage. */
-function makeUserMessage(text) {
+function makeUserMessage(blocks) {
+  const content = Object.freeze(blocks.map(block => Object.freeze(block)))
   return Object.freeze({
     id: randomUUID(),
     role: 'user',
-    content: Object.freeze([{ type: 'text', text: String(text) }]),
+    content,
     source: Object.freeze({ kind: 'user' }),
   })
 }
@@ -177,23 +178,56 @@ function atSeq(value) {
   return value
 }
 
-/** Extract a promptable text payload from one WeCom message body. */
-function extractText(body) {
-  if (!body) return ''
+/**
+ * Collect the promptable payload from one WeCom message body: text segments
+ * (text / voice ASR / mixed) plus downloadable media items (image, file,
+ * video — each carrying a five-minute encrypted URL and its own AES key).
+ */
+function collectIncoming(body) {
+  const parts = { texts: [], images: [], files: [] }
+  if (!body) return parts
   if (typeof body.text?.content === 'string' && body.text.content.trim() !== '') {
-    return body.text.content
+    parts.texts.push(body.text.content)
   }
   if (typeof body.voice?.content === 'string' && body.voice.content.trim() !== '') {
-    return body.voice.content
+    parts.texts.push(body.voice.content)
+  }
+  if (typeof body.image?.url === 'string' && body.image.url !== '') {
+    parts.images.push({ url: body.image.url, aeskey: body.image.aeskey })
+  }
+  if (typeof body.file?.url === 'string' && body.file.url !== '') {
+    parts.files.push({ url: body.file.url, aeskey: body.file.aeskey })
+  }
+  if (typeof body.video?.url === 'string' && body.video.url !== '') {
+    parts.files.push({ url: body.video.url, aeskey: body.video.aeskey })
   }
   const items = body.mixed?.msg_item
   if (Array.isArray(items)) {
-    const parts = items
-      .map(item => (typeof item?.text?.content === 'string' ? item.text.content : ''))
-      .filter(part => part.trim() !== '')
-    if (parts.length > 0) return parts.join('\n')
+    for (const item of items) {
+      if (typeof item?.text?.content === 'string' && item.text.content.trim() !== '') {
+        parts.texts.push(item.text.content)
+      } else if (typeof item?.image?.url === 'string' && item.image.url !== '') {
+        parts.images.push({ url: item.image.url, aeskey: item.image.aeskey })
+      }
+    }
   }
-  return ''
+  return parts
+}
+
+/**
+ * Sniff one image's media type from magic bytes (never trust extensions):
+ * PNG / JPEG / GIF / WebP — the raster formats the attachment path accepts.
+ * @returns an ImageMediaType value, or null when the bytes are not one.
+ */
+function sniffImageMediaType(buffer) {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer ?? [])
+  if (bytes.length < 4) return null
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png'
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg'
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return 'image/gif'
+  if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'image/webp'
+  return null
 }
 
 /** Read the preset a session log records, mirroring the headless adoption rules. */
@@ -703,8 +737,91 @@ function mountClient(ctx, config, eff, logger) {
     }
   }
 
+  /**
+   * Download and durably store one message's media as DSH attachments, then
+   * convert them into user-message content blocks. Images go through
+   * `saveImage` (media type sniffed from magic bytes; on rejection, e.g. a
+   * limit, they fall back to file attachments); files and videos go through
+   * `saveFile`. Every failure degrades to a bracketed note in the prompt text
+   * instead of failing the turn.
+   */
+  async function collectMediaBlocks(client, parts) {
+    const blocks = []
+    const notes = []
+    const attachments = ctx.get('attachments')
+    let imageIndex = 0
+    let fileIndex = 0
+
+    const saveAsFile = async (buffer, name) => {
+      if (attachments === undefined || typeof attachments.saveFile !== 'function') return undefined
+      return await attachments.saveFile({
+        data: buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer ?? []),
+        name,
+      })
+    }
+
+    for (const image of parts.images) {
+      imageIndex += 1
+      const label = `图片${imageIndex}`
+      try {
+        if (typeof image.aeskey !== 'string' || image.aeskey === '') {
+          notes.push(`[${label} 缺少解密密钥，无法下载]`)
+          continue
+        }
+        const { buffer, filename } = await client.downloadFile(image.url, image.aeskey)
+        const mediaType = sniffImageMediaType(buffer)
+        const name = typeof filename === 'string' && filename !== '' ? filename : label
+        if (mediaType !== null && attachments !== undefined && typeof attachments.saveImage === 'function') {
+          try {
+            const ref = await attachments.saveImage({
+              data: buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer),
+              mediaType,
+              name,
+            })
+            blocks.push({ type: 'image', attachment: ref })
+            continue
+          } catch (error) {
+            notes.push(`[${label} ${error?.message ?? '保存失败'}，已改存为文件]`)
+          }
+        }
+        const ref = await saveAsFile(buffer, mediaType === null
+          ? (name.includes('.') ? name : `${name}.bin`)
+          : name)
+        if (ref !== undefined) {
+          blocks.push({ type: 'file', attachment: ref })
+        } else {
+          notes.push(`[${label} 保存失败：附件服务不可用]`)
+        }
+      } catch (error) {
+        notes.push(`[${label} 下载失败：${error?.message ?? String(error)}]`)
+      }
+    }
+
+    for (const file of parts.files) {
+      fileIndex += 1
+      const label = fileIndex === 1 && parts.images.length === 0 ? '文件' : `文件${fileIndex}`
+      try {
+        if (typeof file.aeskey !== 'string' || file.aeskey === '') {
+          notes.push(`[${label} 缺少解密密钥，无法下载]`)
+          continue
+        }
+        const { buffer, filename } = await client.downloadFile(file.url, file.aeskey)
+        const ref = await saveAsFile(buffer, typeof filename === 'string' && filename !== '' ? filename : label)
+        if (ref !== undefined) {
+          blocks.push({ type: 'file', attachment: ref })
+        } else {
+          notes.push(`[${label} 保存失败：附件服务不可用]`)
+        }
+      } catch (error) {
+        notes.push(`[${label} 下载失败：${error?.message ?? String(error)}]`)
+      }
+    }
+
+    return { blocks, notes }
+  }
+
   /** Process one deduplicated user message end to end. */
-  async function processMessage(client, frame, body, text, userid) {
+  async function processMessage(client, frame, body, text, userid, parts) {
     const sessionId = sessionKeyFor(eff, body)
     try {
       await ctx.get('loader')?.await?.()
@@ -717,6 +834,9 @@ function mountClient(ctx, config, eff, logger) {
           ctx.get('approval')?.setPolicy?.(agent, config.approvalPolicy)
         }
       } catch { /* policy is best-effort */ }
+
+      // 下载并保存媒体（在占位帧之前：下载可能耗时，先让用户看到思考中）。
+      const media = await collectMediaBlocks(client, parts ?? { images: [], files: [] })
 
       const firstSeq = Number(agent.session.seq)
       const streamer = config.streamReply === true
@@ -738,7 +858,13 @@ function mountClient(ctx, config, eff, logger) {
       })
       let timedOut = false
       try {
-        agent.followup(makeUserMessage(prefixBotSource(eff, text)))
+        const blocks = []
+        const promptText = prefixBotSource(eff, text) + (media.notes.length > 0 ? `\n${media.notes.join('\n')}` : '')
+        if (promptText.trim() !== '' || media.blocks.length === 0) {
+          blocks.push({ type: 'text', text: promptText === '' ? '（无文字内容）' : promptText })
+        }
+        blocks.push(...media.blocks)
+        agent.followup(makeUserMessage(blocks))
         try {
           await waitQuiescent(agent, config.turnTimeoutMs)
         } catch (error) {
@@ -789,17 +915,16 @@ function mountClient(ctx, config, eff, logger) {
     if (isGroup && body?.chatid === undefined) return
     if (isGroup && eff.allowGroups !== true) return
     if (markSeen(body?.msgid)) return
-    let text = extractText(body)
-    if (isGroup) {
+    const parts = collectIncoming(body)
+    if (isGroup && parts.texts.length > 0) {
       // 群聊 @ 触发的消息通常以「@机器人名 」开头：剥离后再注入 prompt。
-      text = text.replace(/^@[^@\s]{1,64}\s*/, '').trim()
-      if (text === '') return // 纯 @ 无内容：不触发回合
+      parts.texts[0] = parts.texts[0].replace(/^@[^@\s]{1,64}\s*/, '').trim()
+      if (parts.texts[0] === '') parts.texts.shift()
     }
-    if (text === '') {
-      void sendText(client, frame, '目前我暂时只能处理文字消息哦～')
-      return
-    }
-    void enqueue(sessionKeyFor(eff, body), () => processMessage(client, frame, body, text, userid))
+    const text = parts.texts.filter(item => item.trim() !== '').join('\n').trim()
+    const hasMedia = parts.images.length > 0 || parts.files.length > 0
+    if (text === '' && !hasMedia) return // 纯 @ 或空消息：不触发回合
+    void enqueue(sessionKeyFor(eff, body), () => processMessage(client, frame, body, text, userid, parts))
   }
 
   // Mount the long connection; the returned closure disposes it. Registered
