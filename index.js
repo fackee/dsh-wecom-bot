@@ -795,13 +795,37 @@ function registerConfigTool(ctx, config, logger) {
     return
   }
 
+  /**
+   * 完整配置快照：每次写入都携带全部字段，保证 profile 层不会因缺少字段
+   * 而丢掉共享配置（尤其是 workspaceDir / approvalPolicy 等）。
+   * @param bots - 机器人列表。
+   * @param workspaceDirOverride - 可选的全局工作目录覆盖（update 动作用）。
+   * @param base - 全局字段的最新持久化值（编辑回调传入的 cur）；缺省用激活快照。
+   */
+  const fullConfig = (bots, workspaceDirOverride, base) => {
+    const g = (base && typeof base === 'object') ? base : config
+    return {
+      botId: String(g.botId ?? ''),
+      secret: String(g.secret ?? ''),
+      agentPreset: String(g.agentPreset ?? ''),
+      workspaceDir: workspaceDirOverride !== undefined ? String(workspaceDirOverride) : String(g.workspaceDir ?? ''),
+      approvalPolicy: g.approvalPolicy ?? 'never',
+      streamReply: g.streamReply !== false,
+      allowGroups: g.allowGroups === true,
+      greeting: String(g.greeting ?? ''),
+      turnTimeoutMs: Number(g.turnTimeoutMs) > 0 ? Number(g.turnTimeoutMs) : 600000,
+      bots,
+    }
+  }
+
   const definition = {
     name: 'wecom_bot_config',
     description:
       '管理 wecom-bot-bridge 插件的企业微信机器人配置。list 列出已配置机器人（Secret 打码）；'
       + 'set_secret 为指定 BotID 设置/更新 Secret；set_name 设置/更新机器人显示名称（注入消息前缀「消息来自{name}机器人: 」）；'
-      + 'update 更新已有机器人的可选字段（allowGroups/agentPreset/greeting/name/secret，botId 留空且给出 allowGroups 时应用到全部机器人）；'
-      + 'add 新增机器人（BotID+Secret，可带 name/preset/群聊/欢迎语覆盖）；remove 删除机器人。保存后插件自动重启并按新配置重连。',
+      + 'update 更新已有机器人的可选字段（allowGroups/agentPreset/greeting/name/secret，botId 留空且给出 allowGroups 时应用到全部机器人；给出 workspaceDir 时修改全局工作目录）；'
+      + 'add 新增或覆盖机器人（upsert：BotID 已存在时以本次配置为准，未给出的字段保留原值）；remove 删除机器人。'
+      + '每次保存都完整保留全局设置（工作区/审批策略等），不会因增删机器人而丢失。保存后插件自动重启并按新配置重连。',
     parameters: {
       type: 'object',
       properties: {
@@ -834,6 +858,10 @@ function registerConfigTool(ctx, config, logger) {
           type: 'string',
           description: '可选（add/update）：用户当天首次进入会话时的欢迎语。',
         },
+        workspaceDir: {
+          type: 'string',
+          description: '可选（update）：全部机器人会话的工作目录（绝对路径）。update 时给出即修改全局配置。',
+        },
       },
       required: ['action'],
       additionalProperties: false,
@@ -853,9 +881,42 @@ function registerConfigTool(ctx, config, logger) {
       if (editor === undefined || typeof editor.edit !== 'function' || entry === undefined) {
         throw new Error('当前 profile 未提供配置编辑器，无法保存机器人配置')
       }
-      const current = (Array.isArray(config.bots) ? config.bots : []).map(bot => ({ ...bot }))
+
+      // 机器人列表以「编辑器当前持久化值」为准（cur.bots），config 快照只作兜底，
+      // 避免同进程连续多次写入时用旧快照覆盖新配置。
+      const latestBots = (cur) => {
+        const source = Array.isArray(cur?.bots) ? cur.bots : (Array.isArray(config.bots) ? config.bots : [])
+        return source.map(bot => ({ ...bot }))
+      }
+      const idOf = bot => String(bot?.botId ?? '').trim()
+      const findBot = (bots, id) => bots.find(bot => idOf(bot) === id)
+
+      /**
+       * 在编辑回调内对最新列表应用 mutator 并写入完整配置快照。
+       * mutator 抛错则本次编辑整体失败、不落盘。
+       */
+      const applyBots = async (mutator, workspaceDirOverride) => {
+        let report
+        await editor.edit(entry, (cur) => {
+          const bots = latestBots(cur)
+          report = mutator(bots)
+          return fullConfig(bots, workspaceDirOverride, cur)
+        })
+        return report
+      }
 
       if (args.action === 'list') {
+        // list 只读：用编辑器当前用户层值渲染（读不到时退回 config 快照）。
+        let snapshot
+        try {
+          const row = editor.configuration?.().find(row =>
+            row.entry === entry || (entry?.id !== undefined && row.entry?.id === entry.id))
+          const rows = row?.override?.bots
+          snapshot = Array.isArray(rows) ? rows : config.bots
+        } catch {
+          snapshot = config.bots
+        }
+        const current = (Array.isArray(snapshot) ? snapshot : []).map(bot => ({ ...bot }))
         const lines = current.length === 0
           ? ['（尚未配置任何机器人）']
           : current.map((bot, index) => renderBot(bot, index))
@@ -867,81 +928,109 @@ function registerConfigTool(ctx, config, logger) {
         if (botId === '' || String(args.secret ?? '') === '') {
           throw new Error('set_secret 需要 botId 和 secret 两个参数')
         }
-        const target = current.find(bot => String(bot?.botId ?? '').trim() === botId)
-        if (target === undefined) {
-          throw new Error(`未找到 BotID "${botId}"；当前已配置：${current.map(bot => bot.botId).join(', ') || '(无)'}`)
-        }
-        target.secret = String(args.secret)
-        await editor.edit(entry, (cur) => ({ ...cur, bots: current }))
-        return { report: `已更新 ${botId} 的 Secret。插件正在重启并按新配置重连。` }
+        const report = await applyBots((bots) => {
+          const target = findBot(bots, botId)
+          if (target === undefined) {
+            throw new Error(`未找到 BotID "${botId}"；当前已配置：${bots.map(idOf).join(', ') || '(无)'}`)
+          }
+          target.secret = String(args.secret)
+          return `已更新 ${botId} 的 Secret。插件正在重启并按新配置重连。`
+        })
+        return { report }
       }
 
       if (args.action === 'set_name') {
         if (botId === '') {
           throw new Error('set_name 需要 botId 参数')
         }
-        const target = current.find(bot => String(bot?.botId ?? '').trim() === botId)
-        if (target === undefined) {
-          throw new Error(`未找到 BotID "${botId}"；当前已配置：${current.map(bot => bot.botId).join(', ') || '(无)'}`)
-        }
         const name = String(args.name ?? '').trim()
-        target.name = name
-        await editor.edit(entry, (cur) => ({ ...cur, bots: current }))
-        return {
-          report: name === ''
+        const report = await applyBots((bots) => {
+          const target = findBot(bots, botId)
+          if (target === undefined) {
+            throw new Error(`未找到 BotID "${botId}"；当前已配置：${bots.map(idOf).join(', ') || '(无)'}`)
+          }
+          target.name = name
+          return name === ''
             ? `已清除 ${botId} 的显示名称（此后消息前缀回退为 BotID）。插件正在重启并按新配置重连。`
-            : `已设置 ${botId} 的显示名称为「${name}」，后续消息将以「消息来自${name}机器人: 」前缀注入。插件正在重启并按新配置重连。`,
-        }
+            : `已设置 ${botId} 的显示名称为「${name}」，后续消息将以「消息来自${name}机器人: 」前缀注入。插件正在重启并按新配置重连。`
+        })
+        return { report }
       }
 
       if (args.action === 'update') {
+        // 全局字段：workspaceDir（全部机器人会话的工作目录）。
+        const workspaceDir = String(args.workspaceDir ?? '').trim()
         // botId 留空且给出 allowGroups → 应用到全部机器人（批量开关群聊）。
         const applyAll = botId === '' && args.allowGroups !== undefined
-        const targets = applyAll ? current : current.filter(bot => String(bot?.botId ?? '').trim() === botId)
-        if (targets.length === 0) {
-          throw new Error(`未找到 BotID "${botId}"；当前已配置：${current.map(bot => bot.botId).join(', ') || '(无)'}`)
-        }
-        for (const target of targets) {
-          if (args.name !== undefined) target.name = String(args.name).trim()
-          if (args.agentPreset !== undefined) target.agentPreset = String(args.agentPreset)
-          if (args.allowGroups !== undefined) target.allowGroups = args.allowGroups === true
-          if (args.greeting !== undefined) target.greeting = String(args.greeting)
-          if (args.secret !== undefined && args.secret !== '') target.secret = String(args.secret)
-        }
-        await editor.edit(entry, (cur) => ({ ...cur, bots: current }))
-        const names = targets.map(t => t.botId).join(', ')
-        return {
-          report: `已更新 ${names}${args.allowGroups !== undefined ? `（群聊=${args.allowGroups === true ? '开' : '关'}）` : ''}。插件正在重启并按新配置重连。`,
-        }
+        const report = await applyBots((bots) => {
+          const targets = applyAll ? bots : bots.filter(bot => idOf(bot) === botId)
+          if (targets.length === 0 && workspaceDir === '') {
+            throw new Error(`未找到 BotID "${botId}"；当前已配置：${bots.map(idOf).join(', ') || '(无)'}（若要改全局工作目录请给 workspaceDir 参数）`)
+          }
+          for (const target of targets) {
+            if (args.name !== undefined) target.name = String(args.name).trim()
+            if (args.agentPreset !== undefined) target.agentPreset = String(args.agentPreset)
+            if (args.allowGroups !== undefined) target.allowGroups = args.allowGroups === true
+            if (args.greeting !== undefined) target.greeting = String(args.greeting)
+            if (args.secret !== undefined && args.secret !== '') target.secret = String(args.secret)
+          }
+          const parts = []
+          if (workspaceDir !== '') parts.push(`全局工作目录 → ${workspaceDir}`)
+          if (targets.length > 0) parts.push(`已更新 ${targets.map(t => idOf(t)).join(', ')}${args.allowGroups !== undefined ? `（群聊=${args.allowGroups === true ? '开' : '关'}）` : ''}`)
+          return `${parts.join('；')}。插件正在重启并按新配置重连。`
+        }, workspaceDir !== '' ? workspaceDir : undefined)
+        return { report }
       }
 
       if (args.action === 'add') {
         if (botId === '' || String(args.secret ?? '') === '') {
           throw new Error('add 需要 botId 和 secret 两个参数')
         }
-        if (current.some(bot => String(bot?.botId ?? '').trim() === botId)) {
-          throw new Error(`BotID "${botId}" 已存在；如需更新 Secret 请用 set_secret。`)
-        }
-        current.push({
+        // Upsert 语义：BotID 已存在时以本次给出的配置为准（未给出的字段保留旧值），
+        // 并把该条目移到列表末尾（列表顺序 = 最近更新顺序）。
+        const draft = {
           botId,
           secret: String(args.secret),
-          name: String(args.name ?? '').trim(),
-          agentPreset: String(args.agentPreset ?? ''),
-          allowGroups: args.allowGroups === true,
-          greeting: String(args.greeting ?? ''),
+          name: args.name !== undefined ? String(args.name).trim() : undefined,
+          agentPreset: args.agentPreset !== undefined ? String(args.agentPreset) : undefined,
+          allowGroups: args.allowGroups !== undefined ? args.allowGroups === true : undefined,
+          greeting: args.greeting !== undefined ? String(args.greeting) : undefined,
+        }
+        const report = await applyBots((bots) => {
+          const existingIndex = bots.findIndex(bot => idOf(bot) === botId)
+          if (existingIndex >= 0) {
+            const merged = { ...bots[existingIndex] }
+            for (const [key, value] of Object.entries(draft)) {
+              if (value !== undefined && !(key === 'secret' && value === '')) merged[key] = value
+            }
+            bots.splice(existingIndex, 1)
+            bots.push(merged)
+            const renamed = draft.name !== undefined && draft.name !== '' ? `，名称「${draft.name}」` : ''
+            return `机器人 ${botId} 已存在，已按本次配置覆盖更新${renamed}（未给出的字段保留原值），并移到列表末尾。插件正在重启并按新配置重连。`
+          }
+          bots.push({
+            botId,
+            secret: draft.secret,
+            name: draft.name ?? '',
+            agentPreset: draft.agentPreset ?? '',
+            allowGroups: draft.allowGroups ?? false,
+            greeting: draft.greeting ?? '',
+          })
+          return `已添加机器人 ${botId}${draft.name ? `（「${draft.name}」）` : ''}。插件正在重启并按新配置重连。`
         })
-        await editor.edit(entry, (cur) => ({ ...cur, bots: current }))
-        return { report: `已添加机器人 ${botId}${String(args.name ?? '').trim() ? `（「${String(args.name).trim()}」）` : ''}。插件正在重启并按新配置重连。` }
+        return { report }
       }
 
       // remove
       if (botId === '') throw new Error('remove 需要 botId 参数')
-      const next = current.filter(bot => String(bot?.botId ?? '').trim() !== botId)
-      if (next.length === current.length) {
-        throw new Error(`未找到 BotID "${botId}"；当前已配置：${current.map(bot => bot.botId).join(', ') || '(无)'}`)
-      }
-      await editor.edit(entry, (cur) => ({ ...cur, bots: next }))
-      return { report: `已删除机器人 ${botId}（剩余 ${next.length} 个）。插件正在重启并按新配置重连。` }
+      const report = await applyBots((bots) => {
+        const next = bots.filter(bot => idOf(bot) !== botId)
+        if (next.length === bots.length) {
+          throw new Error(`未找到 BotID "${botId}"；当前已配置：${bots.map(idOf).join(', ') || '(无)'}`)
+        }
+        return `已删除机器人 ${botId}（剩余 ${next.length} 个）。插件正在重启并按新配置重连。`
+      })
+      return { report }
     },
   }
 
