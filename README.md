@@ -65,7 +65,7 @@ git clone https://github.com/fackee/dsh-wecom-bot
 | `botId` / `secret` | `''` | 单机器人模式凭证（也可用环境变量 `WECOM_BOT_ID` / `WECOM_BOT_SECRET`） |
 | `bots` | `[]` | 多机器人列表；每项 `botId`/`secret` 必填，可覆盖 `name`/`agentPreset`/`allowGroups`/`greeting` |
 | `agentPreset` | `standard` | 机器人会话使用的 agent preset |
-| `workspaceDir` | Host 默认 | 会话工作目录（绝对路径） |
+| `workspaceDir` | Host 默认 | 会话工作目录（绝对路径）；**变更后所有机器人会话在下一回合自动跟随新工作区**（目录不存在会自动创建） |
 | `approvalPolicy` | `never` | 无人值守：需审批操作自动拒绝；`ask` 转 GUI 应答 |
 | `streamReply` | `true` | 流式回复 |
 | `allowGroups` | `false` | 是否响应群聊 @ 消息（可被机器人条目覆盖） |
@@ -169,7 +169,7 @@ git clone https://github.com/fackee/dsh-wecom-bot
 | `botId` / `secret` | `''` | Single-bot credentials (env: `WECOM_BOT_ID` / `WECOM_BOT_SECRET`) |
 | `bots` | `[]` | Multi-bot list (`botId`/`secret` required; optional `name`, `agentPreset`, `allowGroups`, `greeting`) |
 | `agentPreset` | `standard` | Agent preset for bot sessions |
-| `workspaceDir` | Host default | Session working directory |
+| `workspaceDir` | Host default | Session working directory; when changed, all bot sessions follow it on their next message (created on demand) |
 | `approvalPolicy` | `never` | Unattended: approval-requiring actions are auto-rejected; `ask` routes to the GUI |
 | `streamReply` | `true` | Stream replies |
 | `allowGroups` | `false` | Answer group @-mentions (per-bot override supported) |
