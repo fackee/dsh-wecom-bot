@@ -20,6 +20,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import fsSync from 'node:fs'
 import path from 'node:path'
 import z from '@deepseek-ai/schemastery'
 import sdkModule, * as sdkNamed from '@wecom/aibot-node-sdk'
@@ -484,6 +485,59 @@ function mountClient(ctx, config, eff, logger) {
     return process.cwd()
   }
 
+  /** Whether one absolute path is an existing directory. */
+  function isUsableDirectory(dirPath) {
+    if (typeof dirPath !== 'string' || dirPath === '') return false
+    try {
+      return fsSync.statSync(dirPath).isDirectory()
+    } catch {
+      return false
+    }
+  }
+
+  /** Create one directory (recursive); returns whether it is usable afterwards. */
+  function ensureDir(dirPath) {
+    if (isUsableDirectory(dirPath)) return true
+    try {
+      fsSync.mkdirSync(dirPath, { recursive: true })
+      logger.info(`wecom-bot: 工作目录不存在，已创建 ${dirPath}`)
+      return true
+    } catch (error) {
+      logger.warn(`wecom-bot: 工作目录创建失败 ${dirPath}：${error?.message ?? error}`)
+      return false
+    }
+  }
+
+  /**
+   * Self-heal one agent's working directory: bot sessions persist the cwd they
+   * were created with; when that directory is later removed or renamed (e.g.
+   * the user moved to a new workspace), every turn would fail with
+   * "directory does not exist". Repair = switch the live agent to the
+   * currently configured workspace (creating it when missing).
+   */
+  async function repairWorkingDirectory(agent) {
+    const wd = ctx.get('workingDirectory')
+    if (wd === undefined || typeof wd.get !== 'function' || typeof wd.set !== 'function') return
+    let current
+    try {
+      current = wd.get(agent.session)
+    } catch {
+      return
+    }
+    if (typeof current !== 'string' || current === '' || isUsableDirectory(current)) return
+    const desired = resolveCwd()
+    if (!ensureDir(desired)) {
+      logger.warn(`wecom-bot: 原工作目录已失效（${current}）且配置的工作区不可用，本轮仍可能失败`)
+      return
+    }
+    try {
+      await wd.set(agent, desired)
+      logger.info(`wecom-bot: 会话原工作目录已失效（${current}），已切换到 ${desired}`)
+    } catch (error) {
+      logger.warn(`wecom-bot: 工作目录切换失败（${current} → ${desired}）：${error?.message ?? error}`)
+    }
+  }
+
   /** Current provider/model pair for a fresh or resumed run. */
   function buildAgentOptions() {
     try {
@@ -572,9 +626,11 @@ function mountClient(ctx, config, eff, logger) {
         }
       }
     }
+    const createCwd = resolveCwd()
+    if (!isUsableDirectory(createCwd)) ensureDir(createCwd)
     const handle = await agents.create({
       sessionId,
-      meta: { cwd: resolveCwd() },
+      meta: { cwd: createCwd },
       agentOptions,
       setup: presetSetup(eff.agentPreset),
     })
@@ -636,6 +692,9 @@ function mountClient(ctx, config, eff, logger) {
     try {
       await ctx.get('loader')?.await?.()
       const agent = await acquireAgent(sessionId, userid)
+      // 旧会话记录的工作目录可能已被删除/更名（用户换了工作区）：
+      // 每回合先自愈，避免 "directory does not exist" 直接失败。
+      await repairWorkingDirectory(agent)
       try {
         if (config.approvalPolicy !== undefined) {
           ctx.get('approval')?.setPolicy?.(agent, config.approvalPolicy)
