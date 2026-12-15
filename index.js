@@ -76,6 +76,14 @@ const WSClient = sdkNamed.WSClient ?? sdkModule?.WSClient ?? sdkModule?.default?
 const newReqId =
   sdkNamed.generateReqId ?? (prefix => `${prefix}_${randomUUID().replaceAll('-', '')}`)
 
+/**
+ * Last WeCom conversation context per bot session: lets the send-media tool
+ * (which runs inside the agent turn) reach the client and chat the message
+ * came from without threading the callback frame through DSH. Refreshed on
+ * every received message; cleared when the owning client unmounts.
+ */
+const wecomContexts = new Map()
+
 /**企业微信流式回复单帧 content 的字节上限（协议 20480 字节，留安全余量）。 */
 const MAX_FRAME_BYTES = 20000
 
@@ -420,6 +428,7 @@ export function apply(ctx, config) {
     error: (...args) => { try { ctx.logger?.error?.(...args) } catch { /* noop */ } },
   }
   registerConfigTool(ctx, config, logger)
+  registerSendMediaTool(ctx, logger)
   if (typeof WSClient !== 'function') {
     logger.error('wecom-bot: @wecom/aibot-node-sdk 未提供 WSClient，桥保持休眠')
     return
@@ -823,6 +832,15 @@ function mountClient(ctx, config, eff, logger) {
   /** Process one deduplicated user message end to end. */
   async function processMessage(client, frame, body, text, userid, parts) {
     const sessionId = sessionKeyFor(eff, body)
+    // Register the conversation for wecom_send_media: the chat the message
+    // came from (group chatid / single-chat userid) and the owning client.
+    wecomContexts.set(sessionId, {
+      client,
+      chatid: body?.chattype === 'group' ? String(body.chatid) : userid,
+      botId: eff.botId,
+      userid,
+      at: Date.now(),
+    })
     try {
       await ctx.get('loader')?.await?.()
       const agent = await acquireAgent(sessionId, userid)
@@ -965,6 +983,9 @@ function mountClient(ctx, config, eff, logger) {
     } catch { /* already down */ }
     chains.clear()
     seen.clear()
+    for (const [key, context] of wecomContexts) {
+      if (context.client === client) wecomContexts.delete(key)
+    }
   }
 }
 
@@ -1237,4 +1258,115 @@ function registerConfigTool(ctx, config, logger) {
 
   ctx.effect(() => tools.register(definition), 'wecom-bot.config-tool')
   logger.info('wecom-bot: 配置工具 wecom_bot_config 已注册')
+}
+
+/* ------------------------------------------------------------------ */
+/* send-media tool                                                     */
+/* ------------------------------------------------------------------ */
+
+/** The largest upload the WeCom chunked path accepts (100 × 512 KiB). */
+const MAX_UPLOAD_BYTES = 100 * 512 * 1024
+
+/** Classify one upload as image / voice / video / file for WeCom. */
+function wecomUploadTypeOf(buffer, filename) {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer ?? [])
+  if (bytes.length >= 4) {
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image'
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image'
+    if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return 'image'
+    if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'image'
+  }
+  const ext = String(filename ?? '').split('.').pop().toLowerCase()
+  if (['amr', 'speex'].includes(ext)) return 'voice'
+  if (['mp4', 'mov', 'avi', 'mkv'].includes(ext)) return 'video'
+  return 'file'
+}
+
+/**
+ * Register the model-facing send-media tool. It uploads a workspace file
+ * through the WeCom chunked path and pushes it into the WeCom conversation
+ * the session last received a message from (or an explicit chatid).
+ */
+function registerSendMediaTool(ctx, logger) {
+  const tools = ctx.get('tools')
+  if (tools === undefined || typeof tools.register !== 'function') return
+
+  const definition = {
+    name: 'wecom_send_media',
+    description:
+      '向企业微信对话发送图片/文件/视频/语音。path 是要发送的文件路径（绝对路径，或相对当前会话工作目录）；'
+      + '默认发给当前用户正在对话的企微会话（本回合或最近一条消息的来源），也可用 chatid 指定。'
+      + '单个文件不超过 50MB；图片格式按内容自动识别（PNG/JPEG/GIF/WebP），其余按扩展名归类为 file/voice/video。',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: '要发送的文件路径（绝对路径，或相对当前会话工作目录）。',
+        },
+        chatid: {
+          type: 'string',
+          description: '可选：目标会话 id（单聊为用户 userid，群聊为群 chatid）。缺省发送到当前会话最近一次消息来源。',
+        },
+        filename: {
+          type: 'string',
+          description: '可选：在企微中展示的文件名；缺省用 path 的文件名。',
+        },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: { report: { type: 'string' } },
+        required: ['report'],
+        additionalProperties: false,
+      },
+      render: (_args, value) => [{ type: 'text', text: value.report }],
+    },
+    async execute(args, exec) {
+      const sessionId = exec?.agent?.session?.id
+      const context = sessionId !== undefined ? wecomContexts.get(sessionId) : undefined
+      const chatid = String(args.chatid ?? '').trim() !== ''
+        ? String(args.chatid).trim()
+        : context?.chatid
+      if (chatid === undefined || chatid === '' || context?.client === undefined) {
+        throw new Error('该会话没有已知的企微对话来源：先收到一条该用户/群的消息后再发送，或显式给出 chatid')
+      }
+
+      const rawPath = String(args.path ?? '').trim()
+      if (rawPath === '') throw new Error('需要 path 参数：要发送的文件路径')
+      const resolved = path.isAbsolute(rawPath) ? rawPath : path.resolve(process.cwd(), rawPath)
+      let buffer
+      try {
+        buffer = fsSync.readFileSync(resolved)
+      } catch (error) {
+        throw new Error(`无法读取文件 ${resolved}：${error?.message ?? error}`)
+      }
+      if (buffer.length === 0) throw new Error(`文件为空：${resolved}`)
+      if (buffer.length > MAX_UPLOAD_BYTES) {
+        throw new Error(`文件超过 50MB 上限：${buffer.length} 字节（${resolved}）`)
+      }
+
+      const filename = String(args.filename ?? '').trim() !== ''
+        ? String(args.filename).trim()
+        : path.basename(resolved)
+      const uploadType = wecomUploadTypeOf(buffer, filename)
+      const upload = await context.client.uploadMedia(
+        buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer),
+        { type: uploadType, filename },
+      )
+      if (upload?.media_id === undefined || upload?.media_id === '') {
+        throw new Error(`上传失败：未返回 media_id（${filename}）`)
+      }
+      await context.client.sendMediaMessage(chatid, uploadType, upload.media_id)
+      return {
+        report: `已向企微会话 ${chatid} 发送${uploadType === 'image' ? '图片' : uploadType === 'voice' ? '语音' : uploadType === 'video' ? '视频' : '文件'}「${filename}」（${Math.ceil(buffer.length / 1024)} KB）。`,
+      }
+    },
+  }
+
+  ctx.effect(() => tools.register(definition), 'wecom-bot.send-media-tool')
+  logger.info('wecom-bot: 发送工具 wecom_send_media 已注册')
 }
