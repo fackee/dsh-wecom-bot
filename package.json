@@ -1,6 +1,6 @@
 {
   "name": "dsh-wecom-bot",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "type": "module",
   "description": "企业微信智能机器人桥插件：通过 WebSocket 长连接接入企微智能机器人（API 模式），按用户维度驱动持久化 DSH 会话；支持多机器人、群聊 @、流式回复、会话内工具配置。DeepSeek Harness plugin: WeCom AI bot bridge over WebSocket long connection with per-user durable sessions, multi-bot, group @-mention, streaming replies.",
   "exports": {

@@ -16,6 +16,7 @@ DeepSeek Harness（DSH）的企业微信智能机器人插件：通过**官方 W
 - **多机器人**：一个插件实例管理任意多个企微机器人，每个条目一条独立长连接，可单独覆盖 `agentPreset` / 群聊开关 / 欢迎语；会话天然隔离。
 - **群聊 @ 触发**：可开关；自动剥离 `@机器人名` 前缀。
 - **流式回复**：遵循企微「累积全文」协议——先显示 `AI思考中……` 占位，首个文本立即替换，打字机式增长，结束帧落定完整全文；单帧 20480 字节上限内做 UTF-8 字节安全截断/分段。
+- **消息队列**：每个会话（机器人 + 用户/群）本地 FIFO 队列——同一时刻只跑一个回合，最多排队 5 条；收到消息即回前置状态消息：`AI处理中`（立即执行）/ `等待处理`（已排队）/ `系统繁忙,请稍后再试`（队列已满）。
 - **三种配置方式**：
   1. 会话内 **agent 工具** `wecom_bot_config`（list / set_secret / set_name / update / add / remove）；
   2. **Plugins 配置页**（Web GUI，按 BotID 逐行填 Secret）；
@@ -77,7 +78,7 @@ git clone https://github.com/fackee/dsh-wecom-bot
 ## 🧠 会话与记忆机制
 
 1. 收到 `aibot_msg_callback` 后按发送者定位持久会话：单聊 `wecom-<botId>-u-<userid>`，群聊 `wecom-<botId>-g-<chatid>`。
-2. 会话不存在 → 以对应 `agentPreset` 创建；已持久化但未存活 → 自动恢复；已存活 → 复用并串行排队。
+2. 会话不存在 → 以对应 `agentPreset` 创建；已持久化但未存活 → 自动恢复；已存活 → 复用。同一会话的连续消息进入本地 FIFO 队列串行处理（每会话最多 5 条等待）。
 3. 消息经 `agent.followup()` 注入，回合结束（含子代理收敛）后回传最终文本；流式增量实时推送。
 4. 上下文压力由 DSH 压缩服务自动处理。
 
@@ -129,6 +130,9 @@ No public IP and no callback URL: this machine dials out to WeCom.
 - **Streaming replies** following WeCom's cumulative protocol: an `AI思考中……` placeholder,
   replaced by real text as it arrives, settled with the full text at `finish`; UTF-8-safe
   truncation/chunking under the 20480-byte frame cap.
+- **Per-session message queue**: one turn in flight at a time, a FIFO wait list capped at
+  5 messages; immediate status notices `AI处理中` (running), `等待处理` (queued), or
+  `系统繁忙,请稍后再试` (queue full).
 - **Three configuration paths**: the `wecom_bot_config` agent tool, the Plugins
   configuration page (Web GUI), or the profile YAML.
 - **Per-bot name prefix**: injected text carries `消息来自{name}机器人: ` so the agent knows
@@ -183,7 +187,8 @@ git clone https://github.com/fackee/dsh-wecom-bot
 1. An incoming `aibot_msg_callback` resolves a durable session: `wecom-<botId>-u-<userid>`
    for 1:1, `wecom-<botId>-g-<chatid>` for groups.
 2. Missing session → created with the configured `agentPreset`; persisted but not live →
-   resumed; live → reused with per-session serialized processing.
+   resumed; live → reused. Consecutive messages for the same session wait in a local
+   FIFO queue (up to 5 waiters) and are processed one turn at a time.
 3. Messages are injected with `agent.followup()`; the final text is returned when the turn
    settles (subagents included), streamed as it arrives.
 4. Context pressure is handled by DSH compaction.

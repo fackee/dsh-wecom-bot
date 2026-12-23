@@ -487,8 +487,15 @@ export function apply(ctx, config) {
 function mountClient(ctx, config, eff, logger) {
   if (typeof WSClient !== 'function') return
 
-  /** Serialized turn processing per session key. */
-  const chains = new Map()
+  /**
+   * 每会话本地开关箱（mailbox）：同一时刻至多 1 个回合执行中，其余消息
+   * 在这里排队等待。key 是 sessionKeyFor() 得到的会话 id（含 botId，天然
+   * 按「机器人 + 用户/群」隔离）。存在即代表该会话有回合在跑或正在收尾。
+   * @type {Map<string, { pending: Array<object> }>}
+   */
+  const mailboxes = new Map()
+  /** 每个会话最多排队等待的消息条数（不含正在执行的那一条）。 */
+  const MAX_QUEUE_LENGTH = 5
   /** Recent message ids for redelivery deduplication. */
   const seen = new Map()
 
@@ -507,14 +514,63 @@ function mountClient(ctx, config, eff, logger) {
     return false
   }
 
-  /** Chain one unit of work behind the session's previous work. */
-  function enqueue(key, work) {
-    const previous = chains.get(key) ?? Promise.resolve()
-    const next = previous.catch(() => { /* previous failure already reported */ }).then(work)
-    chains.set(key, next.finally(() => {
-      if (chains.get(key) === next) chains.delete(key)
-    }))
-    return next
+  /**
+   * 发送一条前置状态提示（独立的一次性流消息，不占用正式回复的 stream id，
+   * 也不影响流式占位）。失败只记日志，不影响队列。
+   */
+  function notifyStatus(client, frame, text) {
+    void sendText(client, frame, text)
+  }
+
+  /**
+   * 把一条已校验的用户消息投进该会话的本地队列：
+   *  - 会话空闲：立即出列执行，回「AI处理中」；
+   *  - 已有回合执行中：排队等待（上限 MAX_QUEUE_LENGTH 条），回「等待处理」；
+   *  - 队列已满：丢弃，回「系统繁忙,请稍后再试」。
+   */
+  function submitMessage(key, item) {
+    const box = mailboxes.get(key)
+    if (box !== undefined) {
+      if (box.pending.length >= MAX_QUEUE_LENGTH) {
+        logger.warn(`wecom-bot: 会话 ${key} 队列已满（等待 ${box.pending.length}/${MAX_QUEUE_LENGTH}），拒绝新消息`)
+        notifyStatus(item.client, item.frame, '系统繁忙,请稍后再试')
+        return
+      }
+      box.pending.push(item)
+      logger.info(`wecom-bot: 会话 ${key} 回合执行中，消息已排队（第 ${box.pending.length}/${MAX_QUEUE_LENGTH} 位）`)
+      notifyStatus(item.client, item.frame, '等待处理')
+      return
+    }
+
+    const created = { pending: [] }
+    mailboxes.set(key, created)
+    notifyStatus(item.client, item.frame, 'AI处理中')
+    void drainMailbox(key, created, item)
+  }
+
+  /**
+   * 串行消费一个会话的队列：先执行入列的当前消息，然后依次出列后续等待
+   * 消息（FIFO）。执行期间 mailbox 一直存在，新消息会排队而不是并发执行；
+   * 全部处理完后删除 mailbox，恢复空闲。
+   */
+  async function drainMailbox(key, box, first) {
+    let current = first
+    try {
+      while (current !== undefined) {
+        try {
+          await processMessage(current.client, current.frame, current.body, current.text, current.userid, current.parts)
+        } catch (error) {
+          logger.error(`wecom-bot: 会话 ${key} 队列消息处理异常：${error?.stack ?? error}`)
+        }
+        current = box.pending.shift()
+        if (current !== undefined) {
+          logger.info(`wecom-bot: 会话 ${key} 出列执行下一条消息（队列剩余 ${box.pending.length} 条）`)
+          notifyStatus(current.client, current.frame, 'AI处理中')
+        }
+      }
+    } finally {
+      if (mailboxes.get(key) === box) mailboxes.delete(key)
+    }
   }
 
   /** Resolve the absolute working directory for bot sessions. */
@@ -942,7 +998,7 @@ function mountClient(ctx, config, eff, logger) {
     const text = parts.texts.filter(item => item.trim() !== '').join('\n').trim()
     const hasMedia = parts.images.length > 0 || parts.files.length > 0
     if (text === '' && !hasMedia) return // 纯 @ 或空消息：不触发回合
-    void enqueue(sessionKeyFor(eff, body), () => processMessage(client, frame, body, text, userid, parts))
+    submitMessage(sessionKeyFor(eff, body), { client, frame, body, text, userid, parts })
   }
 
   // Mount the long connection; the returned closure disposes it. Registered
@@ -981,7 +1037,7 @@ function mountClient(ctx, config, eff, logger) {
     try {
       client.disconnect()
     } catch { /* already down */ }
-    chains.clear()
+    mailboxes.clear()
     seen.clear()
     for (const [key, context] of wecomContexts) {
       if (context.client === client) wecomContexts.delete(key)
