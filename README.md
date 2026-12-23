@@ -15,8 +15,8 @@ DeepSeek Harness（DSH）的企业微信智能机器人插件：通过**官方 W
 - **按用户会话记忆**：单聊会话 id = `wecom-<botId>-u-<userid>`，群聊 = `wecom-<botId>-g-<chatid>`；会话日志由 DSH 持久化（JSONL），重启后自动恢复，历史完整保留。
 - **多机器人**：一个插件实例管理任意多个企微机器人，每个条目一条独立长连接，可单独覆盖 `agentPreset` / 群聊开关 / 欢迎语；会话天然隔离。
 - **群聊 @ 触发**：可开关；自动剥离 `@机器人名` 前缀。
-- **流式回复**：遵循企微「累积全文」协议——先显示 `AI思考中……` 占位，首个文本立即替换，打字机式增长，结束帧落定完整全文；单帧 20480 字节上限内做 UTF-8 字节安全截断/分段。
-- **消息队列**：每个会话（机器人 + 用户/群）本地 FIFO 队列——同一时刻只跑一个回合，最多排队 5 条；收到消息即回前置状态消息：`AI处理中`（立即执行）/ `等待处理`（已排队）/ `系统繁忙,请稍后再试`（队列已满）。
+- **流式回复**：遵循企微「累积全文」协议——同一条流消息先显示状态占位，首个文本立即替换，打字机式增长，结束帧落定完整全文；单帧 20480 字节上限内做 UTF-8 字节安全截断/分段。
+- **消息队列**：每个会话（机器人 + 用户/群）本地 FIFO 队列——同一时刻只跑一个回合，最多排队 5 条；状态占位复用正式回复的流消息（`AI处理中` 立即执行 / `等待处理` 排队中 → 出列后刷新为 `AI处理中` → 全文覆盖），不留单独的状态气泡；仅队列已满时回一条 `系统繁忙,请稍后再试`。
 - **三种配置方式**：
   1. 会话内 **agent 工具** `wecom_bot_config`（list / set_secret / set_name / update / add / remove）；
   2. **Plugins 配置页**（Web GUI，按 BotID 逐行填 Secret）；
@@ -127,12 +127,14 @@ No public IP and no callback URL: this machine dials out to WeCom.
 - **Multi-bot**: one plugin instance runs any number of bots, each with its own long
   connection and optional `agentPreset` / group switch / greeting overrides.
 - **Group @-mentions**: toggleable; the leading `@bot` prefix is stripped before prompting.
-- **Streaming replies** following WeCom's cumulative protocol: an `AI思考中……` placeholder,
-  replaced by real text as it arrives, settled with the full text at `finish`; UTF-8-safe
+- **Streaming replies** following WeCom's cumulative protocol: one stream message per
+  incoming message starts with a status placeholder, replaced by real text as it arrives,
+  settled with the full text at `finish`; UTF-8-safe
   truncation/chunking under the 20480-byte frame cap.
 - **Per-session message queue**: one turn in flight at a time, a FIFO wait list capped at
-  5 messages; immediate status notices `AI处理中` (running), `等待处理` (queued), or
-  `系统繁忙,请稍后再试` (queue full).
+  5 messages. Status placeholders (`AI处理中` running / `等待处理` queued) live on the
+  same stream message as the eventual reply; only a full queue sends a standalone
+  `系统繁忙,请稍后再试` notice.
 - **Three configuration paths**: the `wecom_bot_config` agent tool, the Plugins
   configuration page (Web GUI), or the profile YAML.
 - **Per-bot name prefix**: injected text carries `消息来自{name}机器人: ` so the agent knows

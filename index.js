@@ -320,18 +320,22 @@ function summarizeSession(session, firstSeq) {
  *
  * 企微流式协议语义：每一帧的 content 都是「到目前为止的全文」，客户端对相邻
  * 两帧做 diff 渲染打字机效果；finish=true 帧的 content 即最终落定的消息。
- * 因此本 streamer 维护累积全文：创建时立即下发占位帧（默认「AI思考中……」，
- * 在模型推理、尚无文本输出时可见）；text-delta 到来时追加到 full，首个真实
- * 文本立即替换占位；随后节流地把 full 的（字节安全）快照逐帧下发；结束时以
- * 权威全文（回合摘要）作为 finish 帧落定。超长文本自动分段为多条流消息。
+ * 因此本 streamer 维护累积全文：`placeholder` 非空时立即下发占位首帧；
+ * text-delta 到来时追加到 full，首个真实文本立即替换占位；随后节流地把
+ * full 的（字节安全）快照逐帧下发；结束时以权威全文（回合摘要）作为
+ * finish 帧落定。超长文本自动分段为多条流消息。
+ *
+ * `seedStreamId` 指定一条已经发过前置占位（如「AI处理中」）的流消息，直接
+ * 沿用它继续更新——最终回复会覆盖占位，聊天里只留下一条消息。
  *
  * @returns a handle with `finish(finalText)` and `abort()`.
  */
-function attachStreamer(ctx, agent, client, frame, logger, placeholder) {
+function attachStreamer(ctx, agent, client, frame, logger, placeholder, seedStreamId) {
   const FLUSH_CHARS = 400
   const FLUSH_MS = 1200
-  const streamId = newReqId('stream')
-  const state = { full: '', sent: 0, opened: false, finished: false, pumping: false, urgent: false }
+  const seeded = typeof seedStreamId === 'string' && seedStreamId !== ''
+  let streamId = seeded ? seedStreamId : newReqId('stream')
+  const state = { full: '', sent: 0, opened: seeded, finished: false, pumping: false, urgent: false, reopens: 0 }
 
   const sendFrame = async (content, finish) => {
     try {
@@ -340,11 +344,25 @@ function attachStreamer(ctx, agent, client, frame, logger, placeholder) {
       return true
     } catch (error) {
       logger?.warn?.(`wecom-bot: 流式回复帧发送失败：${error?.message ?? String(error)}`)
-      return false
+      // 企微流消息有刷新时限（约 6 分钟，从用户消息起算）；排队或长回合可能
+      // 让它过期。换一个新的 streamId 重开一条流消息，避免用户只看到占位。
+      if (state.reopens >= 3) return false
+      state.reopens += 1
+      streamId = newReqId('stream')
+      try {
+        await client.replyStream(frame, streamId, content, finish === true)
+        state.opened = true
+        logger?.warn?.('wecom-bot: 流消息已过期，已用新的 streamId 重开')
+        return true
+      } catch (error2) {
+        logger?.warn?.(`wecom-bot: 重开流消息失败：${error2?.message ?? String(error2)}`)
+        return false
+      }
     }
   }
 
-  // 占位首帧：模型还在推理、没有文本输出时，用户先看到「AI思考中……」。
+  // placeholder 非空时：模型还在推理、没有文本输出时先显示它（默认调用方
+  // 已用 seedStreamId 发过「AI处理中」等占位，故 placeholder 传空）。
   const initial = String(placeholder ?? '')
   if (initial !== '') void sendFrame(initial, false)
 
@@ -529,12 +547,41 @@ function mountClient(ctx, config, eff, logger) {
     return false
   }
 
-  /**
-   * 发送一条前置状态提示（独立的一次性流消息，不占用正式回复的 stream id，
-   * 也不影响流式占位）。失败只记日志，不影响队列。
-   */
+  /** 发送一条独立的一次性提示消息（仅队列已满的「系统繁忙」用）。 */
   function notifyStatus(client, frame, text) {
     void sendText(client, frame, text)
+  }
+
+  /**
+   * 在一条**流式占位消息**上展示前置状态（finish=false）。之后正式回复会
+   * 用同一个 streamId 把内容整体覆盖掉（AI处理中 → 回复），因此聊天里
+   * 不会留下单独的「AI处理中」/「等待处理」记录。
+   */
+  function showStatusStream(client, frame, streamId, text) {
+    void client.replyStream(frame, streamId, text, false).catch(error => {
+      logger.warn(`wecom-bot: 状态占位「${text}」发送失败：${error?.message ?? String(error)}`)
+    })
+  }
+
+  /**
+   * 出列时把「等待处理」占位刷新成「AI处理中」（复用同一条流消息）。
+   * 若排队太久让旧流过期，则新开一条流消息。
+   * @returns 可继续用于正式回复的 streamId。
+   */
+  async function promoteQueuedStatus(item) {
+    try {
+      await item.client.replyStream(item.frame, item.streamId, 'AI处理中', false)
+      return item.streamId
+    } catch (error) {
+      logger.warn(`wecom-bot: 「等待处理」占位刷新失败（可能已过期）：${error?.message ?? String(error)}`)
+      const fresh = newReqId('stream')
+      try {
+        await item.client.replyStream(item.frame, fresh, 'AI处理中', false)
+      } catch (error2) {
+        logger.warn(`wecom-bot: 「AI处理中」占位发送失败：${error2?.message ?? String(error2)}`)
+      }
+      return fresh
+    }
   }
 
   /**
@@ -551,15 +598,17 @@ function mountClient(ctx, config, eff, logger) {
         notifyStatus(item.client, item.frame, '系统繁忙,请稍后再试')
         return
       }
+      item.streamId = newReqId('stream')
       box.pending.push(item)
       logger.info(`wecom-bot: 会话 ${key} 回合执行中，消息已排队（第 ${box.pending.length}/${MAX_QUEUE_LENGTH} 位）`)
-      notifyStatus(item.client, item.frame, '等待处理')
+      showStatusStream(item.client, item.frame, item.streamId, '等待处理')
       return
     }
 
     const created = { pending: [] }
     mailboxes.set(key, created)
-    notifyStatus(item.client, item.frame, 'AI处理中')
+    item.streamId = newReqId('stream')
+    showStatusStream(item.client, item.frame, item.streamId, 'AI处理中')
     void drainMailbox(key, created, item)
   }
 
@@ -573,14 +622,14 @@ function mountClient(ctx, config, eff, logger) {
     try {
       while (current !== undefined) {
         try {
-          await processMessage(current.client, current.frame, current.body, current.text, current.userid, current.parts)
+          await processMessage(current.client, current.frame, current.body, current.text, current.userid, current.parts, current.streamId)
         } catch (error) {
           logger.error(`wecom-bot: 会话 ${key} 队列消息处理异常：${error?.stack ?? error}`)
         }
         current = box.pending.shift()
         if (current !== undefined) {
           logger.info(`wecom-bot: 会话 ${key} 出列执行下一条消息（队列剩余 ${box.pending.length} 条）`)
-          notifyStatus(current.client, current.frame, 'AI处理中')
+          current.streamId = await promoteQueuedStatus(current)
         }
       }
     } finally {
@@ -824,12 +873,15 @@ function mountClient(ctx, config, eff, logger) {
     }
   }
 
-  /** Passive one-shot stream reply carrying the complete text. */
-  async function sendText(client, frame, text) {
+  /**
+   * Passive one-shot stream reply carrying the complete text.
+   * `streamId` 给定时复用它（把占位的那条流消息落定），否则新开一条。
+   */
+  async function sendText(client, frame, text, streamId) {
     const payload = utf8Truncate(String(text ?? ''), MAX_FRAME_BYTES)
     if (payload === '') return
     try {
-      await client.replyStream(frame, newReqId('stream'), payload, true)
+      await client.replyStream(frame, streamId ?? newReqId('stream'), payload, true)
     } catch (error) {
       logger.error(`wecom-bot: 回复发送失败：${error?.message ?? String(error)}`)
     }
@@ -919,7 +971,7 @@ function mountClient(ctx, config, eff, logger) {
   }
 
   /** Process one deduplicated user message end to end. */
-  async function processMessage(client, frame, body, text, userid, parts) {
+  async function processMessage(client, frame, body, text, userid, parts, streamId) {
     const sessionId = sessionKeyFor(eff, body)
     // Register the conversation for wecom_send_media: the chat the message
     // came from (group chatid / single-chat userid) and the owning client.
@@ -946,8 +998,10 @@ function mountClient(ctx, config, eff, logger) {
       const media = await collectMediaBlocks(client, parts ?? { images: [], files: [] })
 
       const firstSeq = Number(agent.session.seq)
+      // 前置占位（AI处理中 / 等待处理）已经在 streamId 上发过，这里直接沿用同一条
+      // 流消息继续写：首个文本会替换掉占位，finish 帧落定最终回答。
       const streamer = config.streamReply === true
-        ? attachStreamer(ctx, agent, client, frame, logger, 'AI思考中……')
+        ? attachStreamer(ctx, agent, client, frame, logger, '', streamId)
         : undefined
       let failure
       let failureSeq = 0
@@ -991,25 +1045,24 @@ function mountClient(ctx, config, eff, logger) {
       if (timedOut) {
         // 累积协议：用落定帧把占位/部分内容替换为超时提示。
         if (streamer !== undefined) await streamer.finish('⏳ 还在处理上一个请求，完成后会继续；请稍后再发一条消息。')
-        else await sendText(client, frame, '⏳ 还在处理上一个请求，完成后会继续；请稍后再发一条消息。')
+        else await sendText(client, frame, '⏳ 还在处理上一个请求，完成后会继续；请稍后再发一条消息。', streamId)
         return
       }
       if (failure !== undefined || outcome.reason?.kind === 'error') {
         const detail = failure?.message ?? outcome.reason?.error?.message ?? '未知错误'
         if (streamer !== undefined) await streamer.finish(`⚠️ 处理失败：${detail}`)
-        else await sendText(client, frame, `⚠️ 处理失败：${detail}`)
+        else await sendText(client, frame, `⚠️ 处理失败：${detail}`, streamId)
         return
       }
       if (streamer !== undefined) {
         // finish 帧携带权威全文（协议：finish 帧 content 即最终落定消息）。
-        await streamer.finish(outcome.text)
-        if (outcome.text === '') await sendText(client, frame, '（本轮没有产生文本回复）')
+        await streamer.finish(outcome.text === '' ? '（本轮没有产生文本回复）' : outcome.text)
       } else {
-        await sendText(client, frame, outcome.text !== '' ? outcome.text : '（本轮没有产生文本回复）')
+        await sendText(client, frame, outcome.text !== '' ? outcome.text : '（本轮没有产生文本回复）', streamId)
       }
     } catch (error) {
       logger.error(`wecom-bot: 会话 ${sessionId} 处理失败：${error?.stack ?? error}`)
-      await sendText(client, frame, `⚠️ 处理失败：${error?.message ?? String(error)}`)
+      await sendText(client, frame, `⚠️ 处理失败：${error?.message ?? String(error)}`, streamId)
     }
   }
 
