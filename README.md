@@ -17,6 +17,7 @@ DeepSeek Harness（DSH）的企业微信智能机器人插件：通过**官方 W
 - **群聊 @ 触发**：可开关；自动剥离 `@机器人名` 前缀。
 - **流式回复**：遵循企微「累积全文」协议——同一条流消息先显示状态占位，首个文本立即替换，打字机式增长，结束帧落定完整全文；单帧 20480 字节上限内做 UTF-8 字节安全截断/分段。
 - **消息队列**：每个会话（机器人 + 用户/群）本地 FIFO 队列——同一时刻只跑一个回合，最多排队 5 条；状态占位复用正式回复的流消息（`AI处理中` 立即执行 / `等待处理` 排队中 → 出列后刷新为 `AI处理中` → 全文覆盖），不留单独的状态气泡；仅队列已满时回一条 `系统繁忙,请稍后再试`。
+- **多模态回复**：最终回复里的本地图片/文件 markdown 链接自动 `uploadMedia` 并补发为企微 `image`/`file`/`video`/`voice` 消息（企微直接渲染）；也可用 `wecom_send_media` 工具显式发送。图片 ≤10MB、视频 ≤10MB、语音 ≤2MB、文件 ≤20MB。
 - **三种配置方式**：
   1. 会话内 **agent 工具** `wecom_bot_config`（list / set_secret / set_name / update / add / remove）；
   2. **Plugins 配置页**（Web GUI，按 BotID 逐行填 Secret）；
@@ -95,7 +96,7 @@ docs/DETAIL.md      详细使用说明
 
 ## ⚠️ 已知限制
 
-- **媒体接收已支持**：图片/文件/视频自动下载解密存为 DSH 附件并注入模型；语音按转文本处理；agent 可用 `wecom_send_media` 工具把文件/图片发回企微对话（≤50MB）。
+- **媒体接收已支持**：图片/文件/视频自动下载解密存为 DSH 附件并注入模型；语音按转文本处理。回发：回复正文里的本地图片/文件链接自动转成企微媒体消息（最多 5 个），也可用 `wecom_send_media` 工具显式发送（图片 10MB / 视频 10MB / 语音 2MB / 文件 20MB）。
 - 企微智能机器人**暂不支持「引用原消息」回复**（官方能力边界），插件按普通消息回复；入站引用内容不处理。
 - 群聊消息需 `allowGroups: true` 才处理；需先 @ 机器人（企微侧行为）。
 - **Plugins 配置页**在 Web GUI 可用；DSH Desktop 桌面版当前不装载第三方 bundle 的浏览器模块，桌面版请用 `wecom_bot_config` 工具或 YAML 配置（功能等价）。
@@ -135,6 +136,10 @@ No public IP and no callback URL: this machine dials out to WeCom.
   5 messages. Status placeholders (`AI处理中` running / `等待处理` queued) live on the
   same stream message as the eventual reply; only a full queue sends a standalone
   `系统繁忙,请稍后再试` notice.
+- **Multimodal replies**: local image/file markdown links in the final reply are uploaded
+  and sent as real WeCom `image`/`file`/`video`/`voice` messages (up to 5 per reply);
+  `wecom_send_media` still works for explicit sends. Limits: image 10MB, video 10MB,
+  voice 2MB, file 20MB.
 - **Three configuration paths**: the `wecom_bot_config` agent tool, the Plugins
   configuration page (Web GUI), or the profile YAML.
 - **Per-bot name prefix**: injected text carries `消息来自{name}机器人: ` so the agent knows
@@ -208,7 +213,7 @@ docs/DETAIL.md      Detailed usage guide
 
 ## ⚠️ Limitations
 
-- Incoming media is supported: images/files/videos are downloaded, decrypted and stored as DSH attachments for the model; voice is transcribed. Agents can push files/images back to WeCom with the `wecom_send_media` tool (≤50MB).
+- Incoming media is supported: images/files/videos are downloaded, decrypted and stored as DSH attachments for the model; voice is transcribed. Outbound media: local image/file links in the reply text are auto-converted to real WeCom media messages (max 5), and `wecom_send_media` sends explicitly (image 10MB / video 10MB / voice 2MB / file 20MB).
 - WeCom does not expose a native “reply quoting” API for intelligent bots; the plugin
   replies as plain messages and ignores incoming quote content.
 - Group messages require `allowGroups: true` and an @-mention (WeCom-side behavior).

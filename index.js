@@ -132,6 +132,105 @@ function utf8Chunks(text, maxBytes) {
 }
 
 /* ------------------------------------------------------------------ */
+/* outbound media from markdown links                                  */
+/* ------------------------------------------------------------------ */
+
+/** 一条回复里最多自动转成媒体消息的本地链接数。 */
+const MAX_AUTO_MEDIA = 5
+
+/** markdown 图片/链接：`![alt](target)` / `[label](target)`（target 可带 <> 与可选 title）。 */
+const OUTBOUND_LINK_RE = /(!?)\[([^\]]*)\]\(\s*(<[^>]*>|[^\s)]+)(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)/g
+
+/**
+ * 把 markdown 链接的目标解析为本地绝对路径；外链 / 空值返回 undefined。
+ * 支持 `<带空格的路径>`、`file://` URL、`%20` 转义与 `#L24` 行号后缀。
+ */
+function resolveLocalLinkTarget(raw, cwd) {
+  let target = String(raw ?? '').trim()
+  if (target.startsWith('<') && target.endsWith('>')) target = target.slice(1, -1).trim()
+  if (target === '') return undefined
+  if (/^file:/i.test(target)) {
+    target = target.replace(/^file:(?:\/\/)?(?:localhost)?/i, '')
+    if (!target.startsWith('/')) target = `/${target}`
+  } else if (/^[a-z][a-z0-9+.-]*:/i.test(target)) {
+    return undefined // http(s) / mailto / data ...
+  }
+  try { target = decodeURIComponent(target) } catch { /* keep raw */ }
+  const hash = target.indexOf('#')
+  if (hash >= 0) target = target.slice(0, hash)
+  if (target.trim() === '') return undefined
+  return path.isAbsolute(target) ? target : path.resolve(cwd, target)
+}
+
+/** 只读文件头 16 字节，猜该文件适合以哪类企微素材上传（不读全文）。 */
+function guessWecomUploadType(filePath, filename) {
+  let fd
+  try {
+    fd = fsSync.openSync(filePath, 'r')
+    const head = Buffer.alloc(16)
+    const n = fsSync.readSync(fd, head, 0, 16, 0)
+    return wecomUploadTypeOf(head.subarray(0, n), filename)
+  } catch {
+    return 'file'
+  } finally {
+    if (fd !== undefined) { try { fsSync.closeSync(fd) } catch { /* noop */ } }
+  }
+}
+
+/**
+ * 扫描最终回复文本里的本地图片/文件 markdown 链接，替换成「已发送…」文案，
+ * 并返回待发送的媒体清单（按企微类型上限过滤；外链 / 缺失 / 超限 / 代码块内
+ * 的链接保持原样）。
+ *
+ * @param {string} text - 最终回复全文。
+ * @param {string} cwd - 相对路径的解析基准（会话工作目录）。
+ * @returns {{ text: string, items: Array<{ path: string, type: string, filename: string }> }}
+ */
+function extractOutboundMedia(text, cwd) {
+  const source = String(text ?? '')
+  if (!source.includes('](')) return { text: source, items: [] }
+  const items = []
+  const seen = new Set()
+  let out = ''
+  let cursor = 0
+  let converted = 0
+
+  for (const match of source.matchAll(OUTBOUND_LINK_RE)) {
+    if (converted >= MAX_AUTO_MEDIA) break
+    const index = match.index ?? 0
+    const [, , rawLabel, rawTarget] = match
+    // 代码块 / 行内代码里的示例链接不动（粗略反引号奇偶判断）。
+    if (((source.slice(0, index).match(/`/g) ?? []).length % 2) === 1) continue
+
+    const target = resolveLocalLinkTarget(rawTarget, cwd)
+    if (target === undefined) continue
+    let stat
+    try { stat = fsSync.statSync(target) } catch { continue }
+    if (!stat.isFile() || stat.size === 0) continue
+
+    const filename = path.basename(target)
+    const type = guessWecomUploadType(target, filename)
+    const limit = WECOM_MEDIA_LIMITS[type] ?? WECOM_MEDIA_LIMITS.file
+    if (stat.size > limit) continue
+
+    if (!seen.has(target)) {
+      if (items.length >= MAX_AUTO_MEDIA) continue
+      seen.add(target)
+      items.push({ path: target, type, filename })
+    }
+    converted += 1
+    const label = String(rawLabel ?? '').trim()
+    const display = label !== '' ? label : filename
+    const kind = type === 'image' ? '图片' : type === 'video' ? '视频' : type === 'voice' ? '语音' : '文件'
+    out += source.slice(cursor, index) + `（已发送${kind}：${display}）`
+    cursor = index + match[0].length
+  }
+  if (cursor === 0) return { text: source, items: [] }
+  out += source.slice(cursor)
+  return { text: out, items }
+}
+
+/* ------------------------------------------------------------------ */
 /* helpers                                                             */
 /* ------------------------------------------------------------------ */
 
@@ -888,6 +987,31 @@ function mountClient(ctx, config, eff, logger) {
   }
 
   /**
+   * 把回复文本里识别出的本地图片/文件补发为企微媒体消息：
+   * uploadMedia（分片上传）→ media_id → replyMedia（独立一条图片/文件消息）。
+   * 失败只记日志，不影响已落定的文字回复。
+   */
+  async function sendOutboundMedia(client, frame, items) {
+    for (const item of items) {
+      try {
+        const buffer = fsSync.readFileSync(item.path)
+        if (buffer.length === 0) continue
+        const upload = await client.uploadMedia(buffer, { type: item.type, filename: item.filename })
+        if (upload?.media_id === undefined || upload.media_id === '') throw new Error('上传未返回 media_id')
+        await client.replyMedia(
+          frame,
+          item.type,
+          upload.media_id,
+          item.type === 'video' ? { title: item.filename } : undefined,
+        )
+        logger.info(`wecom-bot: 回复中的本地${item.type === 'image' ? '图片' : item.type === 'video' ? '视频' : item.type === 'voice' ? '语音' : '文件'} ${item.path} 已转为企微媒体消息`)
+      } catch (error) {
+        logger.warn(`wecom-bot: 自动发送本地媒体失败（${item.path}）：${error?.message ?? String(error)}`)
+      }
+    }
+  }
+
+  /**
    * Download and durably store one message's media as DSH attachments, then
    * convert them into user-message content blocks. Images go through
    * `saveImage` (media type sniffed from magic bytes; on rejection, e.g. a
@@ -1054,12 +1178,17 @@ function mountClient(ctx, config, eff, logger) {
         else await sendText(client, frame, `⚠️ 处理失败：${detail}`, streamId)
         return
       }
+      // 回复正文里指向本地图片/文件的 markdown 链接 → 换成「已发送…」文案，
+      // 随后以真正的企微图片/文件消息补发（企微里能直接看/下载）。
+      const outbound = extractOutboundMedia(outcome.text, resolveCwd())
+      const finalText = outcome.text === '' ? '（本轮没有产生文本回复）' : outbound.text
       if (streamer !== undefined) {
         // finish 帧携带权威全文（协议：finish 帧 content 即最终落定消息）。
-        await streamer.finish(outcome.text === '' ? '（本轮没有产生文本回复）' : outcome.text)
+        await streamer.finish(finalText)
       } else {
-        await sendText(client, frame, outcome.text !== '' ? outcome.text : '（本轮没有产生文本回复）', streamId)
+        await sendText(client, frame, finalText, streamId)
       }
+      if (outbound.items.length > 0) await sendOutboundMedia(client, frame, outbound.items)
     } catch (error) {
       logger.error(`wecom-bot: 会话 ${sessionId} 处理失败：${error?.stack ?? error}`)
       await sendText(client, frame, `⚠️ 处理失败：${error?.message ?? String(error)}`, streamId)
@@ -1406,8 +1535,21 @@ function registerConfigTool(ctx, config, logger) {
 /* send-media tool                                                     */
 /* ------------------------------------------------------------------ */
 
-/** The largest upload the WeCom chunked path accepts (100 × 512 KiB). */
-const MAX_UPLOAD_BYTES = 100 * 512 * 1024
+/**
+ * 企微各类临时素材的大小上限（官方长连接文档）：
+ * 图片 10MB、语音 2MB、视频 10MB、普通文件 20MB。
+ */
+const WECOM_MEDIA_LIMITS = {
+  image: 10 * 1024 * 1024,
+  voice: 2 * 1024 * 1024,
+  video: 10 * 1024 * 1024,
+  file: 20 * 1024 * 1024,
+}
+
+/** 把一个素材类型的上限格式化成 MB 文案。 */
+function wecomLimitLabel(type) {
+  return `${Math.round((WECOM_MEDIA_LIMITS[type] ?? WECOM_MEDIA_LIMITS.file) / (1024 * 1024))}MB`
+}
 
 /** Classify one upload as image / voice / video / file for WeCom. */
 function wecomUploadTypeOf(buffer, filename) {
@@ -1416,11 +1558,10 @@ function wecomUploadTypeOf(buffer, filename) {
     if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image'
     if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image'
     if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return 'image'
-    if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'image'
   }
   const ext = String(filename ?? '').split('.').pop().toLowerCase()
-  if (['amr', 'speex'].includes(ext)) return 'voice'
-  if (['mp4', 'mov', 'avi', 'mkv'].includes(ext)) return 'video'
+  if (ext === 'amr') return 'voice'
+  if (ext === 'mp4') return 'video'
   return 'file'
 }
 
@@ -1438,7 +1579,8 @@ function registerSendMediaTool(ctx, logger) {
     description:
       '向企业微信对话发送图片/文件/视频/语音。path 是要发送的文件路径（绝对路径，或相对当前会话工作目录）；'
       + '默认发给当前用户正在对话的企微会话（本回合或最近一条消息的来源），也可用 chatid 指定。'
-      + '单个文件不超过 50MB；图片格式按内容自动识别（PNG/JPEG/GIF/WebP），其余按扩展名归类为 file/voice/video。',
+      + '素材上限：图片 ≤10MB（PNG/JPEG/GIF）、视频 ≤10MB（MP4）、语音 ≤2MB（AMR）、文件 ≤20MB。'
+      + '图片按内容识别（PNG/JPEG/GIF），其余按扩展名归类；回复正文里的本地图片/文件 markdown 链接也会自动转成媒体消息。',
     parameters: {
       type: 'object',
       properties: {
@@ -1487,14 +1629,16 @@ function registerSendMediaTool(ctx, logger) {
         throw new Error(`无法读取文件 ${resolved}：${error?.message ?? error}`)
       }
       if (buffer.length === 0) throw new Error(`文件为空：${resolved}`)
-      if (buffer.length > MAX_UPLOAD_BYTES) {
-        throw new Error(`文件超过 50MB 上限：${buffer.length} 字节（${resolved}）`)
-      }
 
       const filename = String(args.filename ?? '').trim() !== ''
         ? String(args.filename).trim()
         : path.basename(resolved)
       const uploadType = wecomUploadTypeOf(buffer, filename)
+      const limit = WECOM_MEDIA_LIMITS[uploadType] ?? WECOM_MEDIA_LIMITS.file
+      if (buffer.length > limit) {
+        const kind = uploadType === 'image' ? '图片' : uploadType === 'voice' ? '语音' : uploadType === 'video' ? '视频' : '文件'
+        throw new Error(`${kind}超过企微上限 ${wecomLimitLabel(uploadType)}：${buffer.length} 字节（${resolved}）`)
+      }
       const upload = await context.client.uploadMedia(
         buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer),
         { type: uploadType, filename },
