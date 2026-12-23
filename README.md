@@ -57,7 +57,7 @@ git clone https://github.com/fackee/dsh-wecom-bot
    - 或 Plugins → 企业微信机器人桥 的配置页逐行填写；
    - 或编辑 profile 的 `cordis.patch.yml` 中 `wecom-bot-bridge` 的 `bots` 列表。
 3. **在企微里对话**：把机器人加为联系人（或拉进群并允许群聊），发消息即触发 agent。
-4. **查看记忆**：每个用户在 DSH 侧是一个普通会话（标题「企微 <userid>」），可在 GUI 里查看轨迹、人工接管。
+4. **查看记忆**：每个用户在 DSH 侧是一个普通会话（单聊标题 `企微单聊-<机器人名称>-<userid>`，群聊 `企微群聊-<机器人名称>-<chatid>`），可在 GUI 里查看轨迹、人工接管。
 
 ## ⚙️ 配置项
 

@@ -152,6 +152,21 @@ function sessionKeyFor(config, body) {
   return asSessionId(`wecom-${bot}-u-${idFragment(body?.from?.userid)}`)
 }
 
+/**
+ * 机器人会话标题：`企微单聊-<机器人名称>-<用户标识>` /
+ * `企微群聊-<机器人名称>-<群标识>`。企微回调只提供 userid / chatid，没有
+ * 姓名 / 群名，所以末尾使用这两个标识符；机器人名称为空时回退用 botId。
+ */
+function sessionTitleFor(eff, body, userid) {
+  const botLabel = String(eff?.name ?? '').trim() || String(eff?.botId ?? '').trim()
+  const isGroup = body?.chattype === 'group'
+  const peer = isGroup ? (String(body?.chatid ?? '').trim() || userid) : userid
+  return `企微${isGroup ? '群聊' : '单聊'}-${botLabel}-${peer}`
+}
+
+/** 旧版自动标题（「企微 <userid>」）——用于把已有会话迁移到新格式。 */
+const LEGACY_SESSION_TITLE_RE = /^企微 \S+$/
+
 /** Build an identified user-role message; mirrors dsh-llm createUserMessage. */
 function makeUserMessage(blocks) {
   const content = Object.freeze(blocks.map(block => Object.freeze(block)))
@@ -695,7 +710,7 @@ function mountClient(ctx, config, eff, logger) {
    * Acquire the live agent for one durable per-user session: reuse a live
    * agent, resume the persisted log, or create a brand-new session.
    */
-  async function acquireAgent(sessionId, userid) {
+  async function acquireAgent(sessionId, userid, body) {
     const agents = ctx.get('agents')
     // 归档会话的 pre-step 会被官方监听者拒绝（每回合 blocked），机器人会永久
     // 卡在占位帧上：检测到即自动解除归档（registry 对未归档 id 无写入 no-op）。
@@ -713,6 +728,7 @@ function mountClient(ctx, config, eff, logger) {
     const live = agents?.get?.(sessionId)
     if (live !== undefined && live !== null) {
       await live.whenIdle?.()
+      refreshLegacyTitle(live, userid, body)
       return live
     }
     const agentOptions = buildAgentOptions()
@@ -735,6 +751,7 @@ function mountClient(ctx, config, eff, logger) {
           // Repair membership for sessions persisted before attach existed
           // (idempotent: re-attaching an already-attached session is a no-op).
           await attachToWorkspace(sessionId, userid)
+          refreshLegacyTitle(handle.agent, userid, body)
           logger.info(`wecom-bot: 已恢复会话 ${sessionId}（用户 ${userid}）`)
           return handle.agent
         } finally {
@@ -750,12 +767,28 @@ function mountClient(ctx, config, eff, logger) {
       agentOptions,
       setup: presetSetup(eff.agentPreset),
     })
-    try {
-      ctx.get('sessionTitle')?.rename?.(handle.agent.session, `企微 ${userid}`)
-    } catch { /* title is cosmetic */ }
+    refreshLegacyTitle(handle.agent, userid, body)
     await attachToWorkspace(sessionId, userid)
     logger.info(`wecom-bot: 已创建会话 ${sessionId}（用户 ${userid}，cwd ${resolveCwd()}）`)
     return handle.agent
+  }
+
+  /**
+   * 把旧版自动标题「企微 <userid>」迁移到新命名格式；用户手动改过的标题
+   * （不匹配旧格式）保持不动。新建会话（尚无标题）也由此写入新标题。
+   */
+  function refreshLegacyTitle(agent, userid, body) {
+    try {
+      const titleService = ctx.get('sessionTitle')
+      if (typeof titleService?.get !== 'function' || typeof titleService?.rename !== 'function') return
+      const snapshot = titleService.get(agent.session)
+      const current = snapshot?.title
+      if (current !== undefined && !LEGACY_SESSION_TITLE_RE.test(current)) return
+      const next = sessionTitleFor(eff, body, userid)
+      if (next !== current) titleService.rename(agent.session, next)
+    } catch (error) {
+      logger.warn(`wecom-bot: 会话标题更新失败（不影响消息处理）：${error?.message ?? error}`)
+    }
   }
 
   /** Drive one turn to quiescence with a bounded wait. */
@@ -899,7 +932,7 @@ function mountClient(ctx, config, eff, logger) {
     })
     try {
       await ctx.get('loader')?.await?.()
-      const agent = await acquireAgent(sessionId, userid)
+      const agent = await acquireAgent(sessionId, userid, body)
       // 每回合把会话工作目录对齐到配置的 workspaceDir：换工作区后所有
       // 机器人会话（含老会话）自动跟随新工作区；目录不存在则自动创建。
       await alignWorkingDirectory(agent)
